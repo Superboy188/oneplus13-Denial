@@ -101,11 +101,23 @@ otg_keepalive
 mkdir -p /newroot
 mount -t ext4 -o rw,noatime "$rootdev" /newroot
 cleanup_failed_mounts() {
+    rc=$?
+    if [ -d /newroot/var/log ]; then
+        {
+            echo "EXIT_CODE=$rc"
+            echo "=== persistent.txt ==="
+            cat /run/evidence/persistent.txt 2>/dev/null || true
+            echo "=== dmesg tail ==="
+            dmesg 2>/dev/null | tail -n 80 || true
+        } > /newroot/var/log/op13-prepare-error.log 2>/dev/null || true
+        sync
+    fi
     umount /newroot/tmp 2>/dev/null || true
     umount /newroot/run 2>/dev/null || true
     umount /newroot
 }
 trap cleanup_failed_mounts EXIT
+set -x
 grep -q ' /newroot ext4 rw,' /proc/mounts
 [ -x /newroot/usr/lib/systemd/systemd ]
 [ "$(cat /newroot/usr/lib/oneplus13-desktop/version)" = 1 ]
