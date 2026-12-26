@@ -174,23 +174,32 @@ EOF
         done ;;
 esac
 mkdir -p "$units/sysinit.target.wants"
-cat > "$units/oneplus13-usb-root-keepalive.service" <<'EOF'
+root_syspath=$(readlink -f "/sys/class/block/${rootdev#/dev/}" 2>/dev/null || true)
+case "$root_syspath" in
+    */usb*)
+        ln -sfn /dev/null "$units/oneplus13-auto-otg.service"
+        cat > "$units/oneplus13-usb-root-keepalive.service" <<'EOF'
 [Unit]
-Description=Keep USB OTG VBUS alive across switch_root until oneplus13-auto-otg takes over
+Description=Keep USB OTG VBUS alive continuously for external USB rootfs
 DefaultDependencies=no
-Before=sysinit.target local-fs.target oneplus13-auto-otg.service
+Before=sysinit.target local-fs.target
 
 [Service]
 Type=simple
-ExecStart=/bin/sh -c 'ep=/sys/bus/auxiliary/devices/pmic_glink.power-supply.0/oneplus13_otg_auto; while [ ! -e /run/oneplus13-auto-otg/desktop-mode ]; do [ -w "$ep" ] && printf "keepalive\n" > "$ep" 2>/dev/null || true; sleep 3; done'
+Restart=always
+RestartSec=1
+ExecStart=/bin/sh -c 'ep=/sys/bus/auxiliary/devices/pmic_glink.power-supply.0/oneplus13_otg_auto; while :; do [ -w "$ep" ] && printf "keepalive\n" > "$ep" 2>/dev/null || true; sleep 3; done'
 EOF
-ln -sfn /run/systemd/system/oneplus13-usb-root-keepalive.service \
-    "$units/sysinit.target.wants/oneplus13-usb-root-keepalive.service"
+        ln -sfn /run/systemd/system/oneplus13-usb-root-keepalive.service \
+            "$units/sysinit.target.wants/oneplus13-usb-root-keepalive.service"
+        ;;
+esac
 mkdir -p /newroot/var/log /newroot/run/evidence
 {
     echo "time=$(date -u +%s 2>/dev/null || echo 0)"
     echo "uname=$(uname -r)"
     echo "rootdev=$rootdev"
+    echo "root_syspath=$root_syspath"
     echo "otg=$(cat "$otg_ep" 2>/dev/null || echo none)"
 } > /newroot/var/log/op13-initramfs.log
 sync
