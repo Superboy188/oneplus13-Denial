@@ -44,11 +44,42 @@ jobs:
           key: ${{ steps.kernel-cache.outputs.cache-primary-key }}
       - name: Package boot.img, boot-debug.img, and boot-ram.img
         run: python3 tools/oneplus13/build-kernel-boot.py
-      - uses: actions/upload-artifact@v4
+      - name: Upload boot.img artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: oneplus13-kernel-boot-${{ github.sha }}
-          path: out/oneplus13-kernel-boot/
-          compression-level: 0
+          name: boot-img-${{ github.sha }}
+          path: |
+            out/oneplus13-kernel-boot/boot.img
+            out/oneplus13-kernel-boot/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload boot-debug.img artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-debug-img-${{ github.sha }}
+          path: |
+            out/oneplus13-kernel-boot/boot-debug.img
+            out/oneplus13-kernel-boot/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload boot-ram.img artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-ram-img-${{ github.sha }}
+          path: |
+            out/oneplus13-kernel-boot/boot-ram.img
+            out/oneplus13-kernel-boot/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload modules artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: modules-${{ github.sha }}
+          path: |
+            out/oneplus13-kernel-boot/modules.tar.gz
+            out/oneplus13-kernel-boot/kernel.config
+            out/oneplus13-kernel-boot/manifest.json
+            out/oneplus13-kernel-boot/SHA256SUMS
           if-no-files-found: error
           retention-days: 30
       - name: Publish GitHub Pre-release for fast download
