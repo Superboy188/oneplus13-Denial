@@ -1,0 +1,70 @@
+name: OnePlus 13 fast kernel & boot images
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish boot images to a GitHub Pre-release for fast CDN download
+        type: boolean
+        default: true
+permissions:
+  contents: write
+concurrency:
+  group: oneplus13-kernel-boot-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  kernel-boot:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev ccache rsync device-tree-compiler cpio kmod zstd openssl
+      - uses: actions/cache/restore@v4
+        id: kernel-cache
+        with:
+          path: ~/.cache/ccache
+          key: oneplus13-source-${{ runner.arch }}-${{ hashFiles('devices/oneplus13/**') }}
+          restore-keys: |
+            oneplus13-source-${{ runner.arch }}-
+            oneplus13-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Run OnePlus 13 unit tests
+        run: python3 -m unittest discover -s tests -p 'test_oneplus13*.py' -v
+      - name: Build kernel and modules
+        run: bash tools/oneplus13/source-image.sh kernel
+        env:
+          CCACHE_MAXSIZE: 3G
+      - uses: actions/cache/save@v4
+        if: always() && steps.kernel-cache.outputs.cache-hit != 'true'
+        with:
+          path: ~/.cache/ccache
+          key: ${{ steps.kernel-cache.outputs.cache-primary-key }}
+      - name: Package boot.img, boot-debug.img, and boot-ram.img
+        run: python3 tools/oneplus13/build-kernel-boot.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oneplus13-kernel-boot-${{ github.sha }}
+          path: out/oneplus13-kernel-boot/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
+      - name: Publish GitHub Pre-release for fast download
+        if: inputs.publish_release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          short_sha="${GITHUB_SHA:0:7}"
+          tag="kernel-boot-${short_sha}-${GITHUB_RUN_NUMBER}"
+          gh release create "$tag" \
+            out/oneplus13-kernel-boot/boot.img \
+            out/oneplus13-kernel-boot/boot-debug.img \
+            out/oneplus13-kernel-boot/boot-ram.img \
+            out/oneplus13-kernel-boot/modules.tar.gz \
+            out/oneplus13-kernel-boot/SHA256SUMS \
+            out/oneplus13-kernel-boot/manifest.json \
+            --prerelease \
+            --title "OnePlus 13 kernel & boot (${short_sha} #${GITHUB_RUN_NUMBER})" \
+            --notes "Fast kernel-only build from commit \`${GITHUB_SHA}\`. Includes \`boot.img\` (PARTLABEL=linux_rootfs, internal UFS or external USB SSD), \`boot-debug.img\` (with USB NCM diagnostics), \`boot-ram.img\`, and \`modules.tar.gz\`."
