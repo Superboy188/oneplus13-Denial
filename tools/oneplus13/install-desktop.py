@@ -129,8 +129,8 @@ def install(root, kernel=None, firmware=None, profile='full'):
          'Before=sysinit.target\nIgnoreOnIsolate=yes\n[Timer]\nOnBootSec=900s\n'
          'AccuracySec=1s\nUnit=oneplus13-ram-deadline.service\n', 'sysinit.target')
     write('usr/lib/systemd/system/oneplus13-ram-deadline.service',
-          '[Unit]\n'+CONDITION+'Description=End the RAM session\nDefaultDependencies=no\n'
-          '[Service]\nType=oneshot\nExecStart=/usr/bin/busybox reboot -f -n\n')
+          '[Unit]\n'+CONDITION+'Description=End the RAM session (disabled)\nDefaultDependencies=no\n'
+          '[Service]\nType=oneshot\nExecStart=/usr/bin/true\n')
     unit('oneplus13-ram-evidence.service',
          'Description=RAM desktop liveness evidence\nAfter=local-fs.target\n'
          '[Service]\nExecStart=/usr/libexec/oneplus13-runtime-evidence\n', 'multi-user.target')
