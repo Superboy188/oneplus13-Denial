@@ -30,11 +30,73 @@ find_part() {
     return 1
 }
 
-for attempt in $(seq 1 20); do
-    rootdev=$(find_part linux_rootfs) && [ -b "$rootdev" ] && break
-    sleep 1
-done
+otg_ep=/sys/bus/auxiliary/devices/pmic_glink.power-supply.0/oneplus13_otg_auto
+
+otg_keepalive() {
+    [ -w "$otg_ep" ] || return 0
+    raw=$(cat "$otg_ep" 2>/dev/null || true)
+    case " $raw " in
+        *' state=1 '*|*' state=5 '*)
+            printf 'keepalive\n' > "$otg_ep" 2>/dev/null || true ;;
+    esac
+}
+
+enable_usb_otg() {
+    for rp in /sys/class/remoteproc/remoteproc*; do
+        [ -e "$rp/name" ] || continue
+        case "$(cat "$rp/name" 2>/dev/null || true)" in
+            *adsp*)
+                if [ "$(cat "$rp/state" 2>/dev/null || true)" = offline ]; then
+                    echo start > "$rp/state" 2>/dev/null || true
+                fi ;;
+        esac
+    done
+    for _ in $(seq 1 15); do
+        if [ -r "$otg_ep" ]; then
+            raw=$(cat "$otg_ep" 2>/dev/null || true)
+            case " $raw " in
+                *' healthy=1 '*)
+                    printf 'arm\n' > "$otg_ep" 2>/dev/null || true
+                    return 0 ;;
+            esac
+        fi
+        sleep 1
+    done
+    return 0
+}
+
+otg_step() {
+    [ -w "$otg_ep" ] || return 0
+    raw=$(cat "$otg_ep" 2>/dev/null || true)
+    state=; gen=; src=
+    for tok in $raw; do
+        case "$tok" in
+            state=*) state=${tok#*=} ;;
+            generation=*) gen=${tok#*=} ;;
+            source=*) src=${tok#*=} ;;
+        esac
+    done
+    if [ "$state" = 0 ] || [ "$state" = 2 ]; then
+        printf 'arm\n' > "$otg_ep" 2>/dev/null || true
+    elif [ "$state" = 5 ] && [ "$src" = 1 ] && [ -n "$gen" ] && [ "$gen" != 0 ]; then
+        printf 'keepalive\n' > "$otg_ep" 2>/dev/null || true
+        printf 'on %s\n' "$gen" > "$otg_ep" 2>/dev/null || true
+    elif [ "$state" = 1 ] || [ "$state" = 5 ]; then
+        printf 'keepalive\n' > "$otg_ep" 2>/dev/null || true
+    fi
+}
+
+rootdev=
+if ! rootdev=$(find_part linux_rootfs) || [ ! -b "$rootdev" ]; then
+    enable_usb_otg
+    for attempt in $(seq 1 25); do
+        otg_step
+        rootdev=$(find_part linux_rootfs) && [ -b "$rootdev" ] && break
+        sleep 1
+    done
+fi
 [ -b "$rootdev" ] || { echo 'Missing linux_rootfs block device'; exit 1; }
+otg_keepalive
 [ "$(blockdev --getro "$rootdev")" = 0 ] || { echo "$rootdev is read-only"; exit 1; }
 mkdir -p /newroot
 mount -t ext4 -o rw,noatime "$rootdev" /newroot
@@ -111,7 +173,13 @@ RuntimeMaxSec=20min
 EOF
         done ;;
 esac
+mkdir -p "$units/sysinit.target.wants"
+if [ -e /newroot/usr/lib/systemd/system/oneplus13-auto-otg.service ]; then
+    ln -sfn /usr/lib/systemd/system/oneplus13-auto-otg.service \
+        "$units/sysinit.target.wants/oneplus13-auto-otg.service"
+fi
 mkdir -p /newroot/run/evidence
 echo ONEPLUS13_PERSISTENT_ROOT_READY > /newroot/run/evidence/rootfs.txt
 /bin/oneplus13-physical-platform /sys
+otg_keepalive
 trap - EXIT

@@ -68,6 +68,29 @@ def main():
     old_sleep = b"  sleep 900 &\n"
     if init.count(old_sleep) == 1:
         files["init"]["data"] = init.replace(old_sleep, b"  sleep 600 &\n")
+    # Bundle ADSP firmware into initramfs so external USB OTG boot can start
+    # ADSP + pmic_glink + VBUS 5V before mounting PARTLABEL=linux_rootfs.
+    adsp_dir = qdata / "firmware/qcom/sm8750/erhai"
+    for d in (
+        "lib",
+        "lib/firmware",
+        "lib/firmware/qcom",
+        "lib/firmware/qcom/sm8750",
+        "lib/firmware/qcom/sm8750/erhai",
+    ):
+        files.setdefault(
+            d, {"mode": 0o040755, "major": 0, "minor": 0, "data": b""}
+        )
+    adsp_files = sorted(p for p in adsp_dir.glob("adsp*") if p.is_file())
+    if not adsp_files:
+        raise ValueError("Missing ADSP firmware files for early USB OTG bringup")
+    for fw in adsp_files:
+        files["lib/firmware/qcom/sm8750/erhai/" + fw.name] = {
+            "mode": 0o100644,
+            "major": 0,
+            "minor": 0,
+            "data": fw.read_bytes(),
+        }
     packed = gzip.compress(
         make_cpio(
             [
