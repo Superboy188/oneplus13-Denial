@@ -83,8 +83,8 @@ static int aa569_send(struct aa569 *ctx, const struct aa569_cmd *cmd,
 	return ret;
 }
 
-/* Compatibility blanking leaves KMS/SPR running: only DBV0 or the already
- * qualified normal starting DBV1433. No low-DBV range, HBM or new calibration.
+/* Continuous normal-range DBV control (0..3515, default 1433, MSB first).
+ * HBM (>3515), PWM mode switching, and AOD remain disabled.
  */
 static int aa569_backlight_update_status(struct backlight_device *backlight)
 {
@@ -96,12 +96,10 @@ static int aa569_backlight_update_status(struct backlight_device *backlight)
 	};
 	int ret = 0;
 
-	if (level < 0 || level > 1)
+	if (level < 0 || level > 3515)
 		return -EINVAL;
-	if (level) {
-		bytes[1] = 0x05;
-		bytes[2] = 0x99;
-	}
+	bytes[1] = (level >> 8) & 0xff;
+	bytes[2] = level & 0xff;
 	mutex_lock(&ctx->lock);
 	/* DRM can update a disabled backlight during teardown; remember props
 	 * without sending a DCS transaction through a powered-down DSI host.
@@ -235,14 +233,20 @@ out:
 static int aa569_enable(struct drm_panel *panel)
 {
 	struct aa569 *ctx = to_aa569(panel);
-	/* Fixed normal-range starting DBV1433, MSB first as in inverted stock
-	 * callback. No HBM, PWM switching, low-DBV, AOD or brightness UI yet.
+	/* Default normal-range DBV1433 (MSB first); restore active backlight level
+	 * when registered. No HBM, PWM switching or AOD yet.
 	 */
-	static const u8 brightness[] = { 0x51, 0x05, 0x99 };
+	int level = ctx->backlight ? backlight_get_brightness(ctx->backlight) : 1433;
+	u8 brightness[] = { 0x51, (level >> 8) & 0xff, level & 0xff };
 	static const struct aa569_cmd bright_cmd = {
 		.length = sizeof(brightness), .type = MIPI_DSI_DCS_LONG_WRITE,
 	};
 	int ret;
+
+	if (level < 0 || level > 3515) {
+		brightness[1] = 0x05;
+		brightness[2] = 0x99;
+	}
 
 	mutex_lock(&ctx->lock);
 	if (!ctx->prepared) {
@@ -360,7 +364,7 @@ static int aa569_probe(struct mipi_dsi_device *dsi)
 	struct device *dev = &dsi->dev;
 	struct aa569 *ctx;
 	const struct backlight_properties props = {
-		.type = BACKLIGHT_RAW, .max_brightness = 1, .brightness = 1,
+		.type = BACKLIGHT_RAW, .max_brightness = 3515, .brightness = 1433,
 	};
 	int ret;
 

@@ -14,16 +14,18 @@ class BlankTests(unittest.TestCase):
     def light(self,root):
         p=root/'oneplus13-aa569';(p/'device/of_node').mkdir(parents=True)
         (p/'device/of_node/compatible').write_bytes(b'oneplus,dodge-aa569\0')
-        for name,value in [('brightness','1'),('max_brightness','1'),('bl_power','0')]:
+        for name,value in [('brightness','1433'),('max_brightness','3515'),('bl_power','0')]:
             (p/name).write_text(value+'\n')
         return p
-    def test_reject_wrong_panel_or_nonbinary_range(self):
+    def test_reject_wrong_panel_or_invalid_range(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);p=self.light(root)
             self.assertEqual(power.find_backlight(root),p/'bl_power')
+            (p/'max_brightness').write_text('0\n')
+            with self.assertRaises(RuntimeError):power.find_backlight(root)
             (p/'max_brightness').write_text('4095\n')
             with self.assertRaises(RuntimeError):power.find_backlight(root)
-            (p/'max_brightness').write_text('1\n');(p/'device/of_node/compatible').write_bytes(b'led-backlight\0')
+            (p/'max_brightness').write_text('3515\n');(p/'device/of_node/compatible').write_bytes(b'led-backlight\0')
             with self.assertRaises(RuntimeError):power.find_backlight(root)
     def test_only_active_uid_or_root_can_control(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -45,7 +47,13 @@ class BlankTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p=self.light(Path(tmp));b=power.Backlight(p/'bl_power');(p/'brightness').write_text('0\n')
             self.assertEqual(b.mode(),3);self.assertEqual(b.request('KEY 0',0,1000),0)
-            self.assertEqual((p/'brightness').read_text().strip(),'1')
+            self.assertEqual((p/'brightness').read_text().strip(),'1433')
+    def test_continuous_brightness_preserved_across_blank_wake(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=self.light(Path(tmp));b=power.Backlight(p/'bl_power');(p/'brightness').write_text('2200\n')
+            self.assertEqual(b.request('KEY 3',0,1000),3)
+            self.assertEqual(b.request('KEY 0',0,1000),0)
+            self.assertEqual((p/'brightness').read_text().strip(),'2200')
     def test_invalid_request_does_not_blank(self):
         with tempfile.TemporaryDirectory() as tmp:
             p=self.light(Path(tmp));b=power.Backlight(p/'bl_power')

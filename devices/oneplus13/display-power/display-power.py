@@ -33,8 +33,9 @@ def find_backlight(root=BACKLIGHT_CLASS):
         found = ', '.join(f'{device.name} ({"/".join(compatibles(device)) or "no OF node"})'
                           for device in devices) or 'none'
         raise RuntimeError(f'expected exactly one {PANEL_BACKLIGHT} backlight, found: {found}')
-    if (panel[0] / 'max_brightness').read_text().strip() != '1':
-        raise RuntimeError('Expected the bounded AA569 binary blank control')
+    max_bl = int((panel[0] / 'max_brightness').read_text().strip())
+    if max_bl < 1 or max_bl > 4094:
+        raise RuntimeError(f'Unexpected AA569 max_brightness: {max_bl}')
     return panel[0] / 'bl_power'
 
 
@@ -51,6 +52,8 @@ def active_uid():
 class Backlight:
     def __init__(self, path):
         self.path = path
+        self.max_brightness = int((self.path.parent / 'max_brightness').read_text().strip())
+        self.last_brightness = min(1433, self.max_brightness)
         self.manual_blank = False
         self.owner = None
 
@@ -59,16 +62,19 @@ class Backlight:
         if value not in (0, 4):
             raise RuntimeError('unexpected backlight power state')
         brightness = int((self.path.parent / 'brightness').read_text().strip())
-        if brightness not in (0, 1):
-            raise RuntimeError('Unexpected AA569 binary brightness')
-        return 0 if value == 0 and brightness == 1 else 3
+        if brightness < 0 or brightness > self.max_brightness:
+            raise RuntimeError('Unexpected AA569 brightness')
+        return 0 if value == 0 and brightness > 0 else 3
 
     def set_mode(self, mode):
         # If the write fails, try to switch the backlight back on instead of
         # stranding the session dark. GNOME owns the authentication boundary.
         try:
-            if mode == 0:
-                (self.path.parent / 'brightness').write_text('1\n')
+            current = int((self.path.parent / 'brightness').read_text().strip())
+            if current > 0:
+                self.last_brightness = min(current, self.max_brightness)
+            if mode == 0 and current == 0:
+                (self.path.parent / 'brightness').write_text(f'{self.last_brightness}\n')
             self.path.write_text('0\n' if mode == 0 else '4\n')
         except OSError:
             self.restore()
@@ -77,7 +83,9 @@ class Backlight:
 
     def restore(self):
         try:
-            (self.path.parent / 'brightness').write_text('1\n')
+            current = int((self.path.parent / 'brightness').read_text().strip())
+            if current <= 0:
+                (self.path.parent / 'brightness').write_text(f'{self.last_brightness}\n')
             self.path.write_text('0\n')
         except OSError:
             pass

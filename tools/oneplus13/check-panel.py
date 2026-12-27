@@ -188,18 +188,22 @@ int main(void) {
    CHECK(!first&&!last&&warnings>0&&off(&c)&&!c.prepared&&!c.enabled);
    CHECK(!aa569_unprepare(&c.panel)&&off(&c));
  }
- /* Binary compatibility blanking must keep the prepared/enabled pipeline,
-  * send only DBV0/1433, and do no transfer after panel power down. */
- fresh(&c);struct backlight_device backlight={.data=&c,.props={.brightness=1}};
+ /* Continuous normal-range brightness (0..3515) must keep the prepared/enabled
+  * pipeline, send MSB-first DBV, reject >3515, and do no transfer after power down. */
+ fresh(&c);struct backlight_device backlight={.data=&c,.props={.brightness=1433}};
  CHECK(!aa569_backlight_update_status(&backlight)&&tx==0);
  CHECK(!aa569_prepare(&c.panel)&&!aa569_enable(&c.panel));
  backlight.props.power=4;CHECK(!aa569_backlight_update_status(&backlight));
  CHECK(last_packet[0]==0x51&&last_packet[1]==0&&last_packet[2]==0&&c.enabled&&c.prepared);
  backlight.props.power=0;CHECK(!aa569_backlight_update_status(&backlight));
  CHECK(last_packet[0]==0x51&&last_packet[1]==5&&last_packet[2]==0x99);
- int before=tx;backlight.props.brightness=2;
+ backlight.props.brightness=3515;CHECK(!aa569_backlight_update_status(&backlight));
+ CHECK(last_packet[0]==0x51&&last_packet[1]==0x0d&&last_packet[2]==0xbb);
+ backlight.props.brightness=1;CHECK(!aa569_backlight_update_status(&backlight));
+ CHECK(last_packet[0]==0x51&&last_packet[1]==0&&last_packet[2]==1);
+ int before=tx;backlight.props.brightness=3516;
  CHECK(aa569_backlight_update_status(&backlight)==-EINVAL&&tx==before);
- backlight.props.brightness=1;fail_group=groups+1;
+ backlight.props.brightness=1433;fail_group=groups+1;
  CHECK(aa569_backlight_update_status(&backlight)==-EIO&&c.enabled&&c.prepared&&!c.lock.held);
  fail_group=0;CHECK(!aa569_unprepare(&c.panel)&&off(&c));before=tx;
  CHECK(!aa569_backlight_update_status(&backlight)&&tx==before);
