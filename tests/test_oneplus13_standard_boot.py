@@ -44,6 +44,16 @@ class StandardBootTests(unittest.TestCase):
             self.assertNotIn("oneplus13.rootfs.sha256", init_text)
             self.assertNotIn("runtime-bindings.private.json", init_text)
 
+    def test_harden_standard_dtb_protects_ldob11(self):
+        from stock import Fdt
+        dtb_path = TOOLS.parents[1] / "devices/oneplus13/qualified-data/calibrated.dtb"
+        hardened = std_boot.harden_standard_dtb(dtb_path.read_bytes())
+        tree = Fdt(hardened)
+        node = tree.nodes["/soc@0/rsc@16500000/regulators-0/ldo11"]
+        self.assertEqual(node["regulator-name"], b"vreg_l11b_1p0\0")
+        self.assertIn("regulator-boot-on", node)
+        self.assertIn("regulator-always-on", node)
+
 
 if __name__ == "__main__":
     unittest.main()

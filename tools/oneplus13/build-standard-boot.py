@@ -67,6 +67,23 @@ def extract_mkbootimg(cache_dir: Path) -> Path:
     return script
 
 
+def harden_standard_dtb(base_dtb: bytes) -> bytes:
+    """Apply OnePlus 13 low-level power-rail protections for standard udev boot.
+
+    On OnePlus 13, no panel consumer explicitly references vreg_l11b_1p0
+    (ldob11); releasing its boot vote during rpmh-regulator sync_state()
+    crashes the phone. Keep it pinned on.
+    """
+    tree = Fdt(base_dtb)
+    l11b_path = "/soc@0/rsc@16500000/regulators-0/ldo11"
+    node = tree.nodes.get(l11b_path)
+    if node is None or node.get("regulator-name") != b"vreg_l11b_1p0\0":
+        raise RuntimeError(f"Expected vreg_l11b_1p0 at {l11b_path}")
+    node["regulator-boot-on"] = b""
+    node["regulator-always-on"] = b""
+    return tree.to_blob()
+
+
 def make_boot_image(
     mkbootimg: Path,
     kernel_gz: Path,
@@ -140,6 +157,7 @@ def main():
     geometry = json.loads((qdata / "boot-geometry.json").read_text())
     nfc_dtb = importlib.import_module("nfc-dtb")
     full_dtb, _ = nfc_dtb.derive((qdata / "calibrated.dtb").read_bytes())
+    full_dtb = harden_standard_dtb(full_dtb)
 
     ramdisk_bytes = build_standard_initramfs(base_initramfs, modules_tar)
     ramdisk_path = out / "initramfs-standard.cpio.gz"
@@ -151,13 +169,13 @@ def main():
     with tempfile.TemporaryDirectory(prefix="op13-mkboot-") as tmp:
         mkbootimg = extract_mkbootimg(Path(tmp))
         persistent_cmdline = (
-            "rdinit=/init panic=15 oneplus13.standard=1 "
+            "rdinit=/init panic=15 fw_devlink=on oneplus13.standard=1 "
             "oneplus13.root=PARTLABEL=linux_rootfs "
             "qcom_battmgr.oneplus13_otg_auto=1"
         )
         ram_cmdline = (
-            "rdinit=/init panic=15 oneplus13.standard=1 oneplus13.ram=1 "
-            "qcom_battmgr.oneplus13_otg_auto=1"
+            "rdinit=/init panic=15 fw_devlink=on oneplus13.standard=1 "
+            "oneplus13.ram=1 qcom_battmgr.oneplus13_otg_auto=1"
         )
         make_boot_image(
             mkbootimg, kernel_gz, ramdisk_path, full_dtb,
