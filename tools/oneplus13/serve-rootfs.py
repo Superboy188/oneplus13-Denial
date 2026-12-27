@@ -2,17 +2,26 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Serve one verified SquashFS as bounded USB chunks; no directory or file browsing."""
 import argparse
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
+import sys
 from common import sha256
 
 CHUNK = 64*1024*1024
 
 
-def handler(image, stats=None):
+def _log(msg):
+    ts = datetime.now().strftime('%H:%M:%S')
+    print(f'[{ts}] {msg}', file=sys.stderr, flush=True)
+
+
+def handler(image, stats=None, verbose=False):
     size = image.stat().st_size
+    total_parts = (size + CHUNK - 1) // CHUNK
+    served_parts = set()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -25,12 +34,18 @@ def handler(image, stats=None):
             self.serve(False)
 
         def serve(self, body):
+            client = self.client_address[0]
             match = re.fullmatch(r'/oneplus13-rootfs.parts/part([0-9]{4})', self.path)
             if not match or int(match[1])*CHUNK >= size:
+                if verbose:
+                    _log(f'{client} {self.command} {self.path} -> 404')
                 self.send_error(404)
                 return
-            offset = int(match[1])*CHUNK
+            part_idx = int(match[1])
+            offset = part_idx*CHUNK
             remaining = min(CHUNK, size-offset)
+            if verbose:
+                _log(f'{client} {self.command} part{part_idx:04d} ({part_idx + 1}/{total_parts}, {remaining / 1048576:.1f} MiB)')
             self.send_response(200)
             self.send_header('Content-Type', 'application/octet-stream')
             self.send_header('Content-Length', str(remaining))
@@ -50,8 +65,16 @@ def handler(image, stats=None):
                             stats['bytes'] += len(data)
                         remaining -= len(data)
                 if stats is not None:
-                    stats['parts'].append(int(match[1]))
+                    stats['parts'].append(part_idx)
+                if verbose:
+                    served_parts.add(part_idx)
+                    if len(served_parts) == total_parts:
+                        _log(f'{client} part{part_idx:04d} done — all {total_parts}/{total_parts} parts served!')
+                    else:
+                        _log(f'{client} part{part_idx:04d} done ({len(served_parts)}/{total_parts})')
             except (BrokenPipeError, ConnectionResetError):
+                if verbose:
+                    _log(f'{client} part{part_idx:04d} disconnected')
                 self.close_connection = True
     return Handler
 
@@ -70,5 +93,6 @@ if __name__ == '__main__':
                       'parts': (image.stat().st_size+CHUNK-1)//CHUNK,
                       'bind': a.bind + ':8000', 'phone_connections': 0}), flush=True)
     if not a.check_only:
-        with ThreadingHTTPServer((a.bind, 8000), handler(image)) as server:
+        _log(f'Listening on http://{a.bind}:8000 — waiting for phone to fetch rootfs...')
+        with ThreadingHTTPServer((a.bind, 8000), handler(image, verbose=True)) as server:
             server.serve_forever()
