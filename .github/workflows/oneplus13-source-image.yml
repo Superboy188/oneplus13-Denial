@@ -214,7 +214,7 @@ jobs:
       - name: Clean self-hosted image workspace after checkout
         if: inputs.all_on_server
         run: git clean -ffdx && git reset --hard HEAD
-      - run: flock /tmp/oneplus13-apt-update.lock sudo apt-get update && flock /tmp/oneplus13-apt.lock sudo apt-get -o DPkg::Lock::Timeout=600 install -y squashfs-tools alsa-utils m4 gcc
+      - run: flock /tmp/oneplus13-apt-update.lock sudo apt-get update && flock /tmp/oneplus13-apt.lock sudo apt-get -o DPkg::Lock::Timeout=600 install -y squashfs-tools alsa-utils m4 gcc cpio device-tree-compiler
       - if: inputs.runtime_qemu
         run: flock /tmp/oneplus13-apt.lock sudo apt-get -o DPkg::Lock::Timeout=600 install -y qemu-system-arm
       # Only same-workflow, same-commit build products are downloaded here.
@@ -239,6 +239,21 @@ jobs:
       - name: Build clean persistent installation bundle
         if: inputs.desktop_profile == 'full'
         run: sudo python3 tools/oneplus13/build-persistent-bundle.py
+      - name: Build clean standard Linux rootfs & boot images
+        if: inputs.desktop_profile == 'full'
+        run: |
+          sudo python3 tools/oneplus13/build-standard-rootfs.py --input out/oneplus13-complete-image/rootfs.squashfs --output out/oneplus13-standard-image
+          python3 tools/oneplus13/build-standard-boot.py --kernel-dir out/oneplus13 --output out/oneplus13-standard-boot
+          cp out/oneplus13-standard-boot/boot-standard.img out/oneplus13-standard-boot/boot-ram-standard.img out/oneplus13-standard-image/
+          (cd out/oneplus13-standard-image && sha256sum rootfs.squashfs boot-standard.img boot-ram-standard.img > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        if: inputs.desktop_profile == 'full'
+        with:
+          name: oneplus13-standard-image-${{ github.sha }}
+          path: out/oneplus13-standard-image/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
       - uses: actions/upload-artifact@v4
         if: inputs.desktop_profile == 'full'
         with:

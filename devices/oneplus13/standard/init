@@ -147,6 +147,7 @@ install_kernel_modules() {
 enable_standard_udev() {
     # Disable legacy modprobe blacklists so standard udev autoloads all drivers.
     for bl in \
+        /newroot/etc/modprobe.d/90-oneplus13-display-manual.conf \
         /newroot/etc/modprobe.d/91-oneplus13-unreviewed-peripherals.conf \
         /newroot/etc/modprobe.d/92-oneplus13-manual-bringup.conf; do
         [ -e "$bl" ] || continue
@@ -157,6 +158,23 @@ enable_standard_udev() {
         fi
     done
 
+    # Disable legacy WirePlumber blanket ALSA block and enable standard UCM rule.
+    wp_block=/newroot/etc/wireplumber/wireplumber.conf.d/90-oneplus13-manual-audio.conf
+    if [ -e "$wp_block" ] || [ -L "$wp_block" ]; then
+        if [ "$ram_mode" = 1 ]; then
+            rm -f "$wp_block"
+        else
+            mount --bind /dev/null "$wp_block" 2>/dev/null || true
+        fi
+    fi
+    wp_ucm_src=/newroot/usr/lib/oneplus13-audio/95-oneplus13-desktop-audio.conf
+    wp_ucm_dst=/newroot/etc/wireplumber/wireplumber.conf.d/95-oneplus13-desktop-audio.conf
+    if [ -f "$wp_ucm_src" ] && [ ! -e "$wp_ucm_dst" ]; then
+        mkdir -p /newroot/etc/wireplumber/wireplumber.conf.d 2>/dev/null || true
+        cp "$wp_ucm_src" "$wp_ucm_dst" 2>/dev/null || true
+        chmod 0644 "$wp_ucm_dst" 2>/dev/null || true
+    fi
+
     # Neutralize legacy hash-locked systemd units via runtime overrides so
     # both existing OnePlus 13 Ubuntu rootfs and clean distro rootfs boot cleanly.
     units=/newroot/run/systemd/system
@@ -166,7 +184,15 @@ enable_standard_udev() {
         oneplus13-persistent-hardware.service \
         oneplus13-persistent-peripherals.service \
         oneplus13-ram-guard.service \
-        oneplus13-ram-deadline.service; do
+        oneplus13-ram-deadline.service \
+        oneplus13-first-user-audio.service \
+        oneplus13-ram-evidence.service \
+        oneplus13-ram-usb.service \
+        oneplus13-ram-dhcp.service \
+        oneplus13-ram-http.service \
+        oneplus13-ram-shell.service \
+        oneplus13-ram-serial.service \
+        oneplus13-charger.service; do
         cat > "$units/$svc" <<'EOF'
 [Unit]
 Description=Disabled legacy bringup wrapper (standard udev active)
