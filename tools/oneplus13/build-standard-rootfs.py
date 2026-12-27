@@ -19,9 +19,14 @@ LEGACY_FILES = (
     "etc/wireplumber/wireplumber.conf.d/90-oneplus13-manual-audio.conf",
     # GDM dependency on legacy firstboot hardware wrapper.
     "etc/systemd/system/gdm.service.d/60-oneplus13-hardware.conf",
-    # Legacy user units for stereo filter wrapper.
+    # Legacy user units and custom stereo-filter / sound-effect wrappers.
     "usr/lib/systemd/user/oneplus13-stereo-filter.service",
     "usr/lib/systemd/user/oneplus13-stereo-orientation.service",
+    "usr/share/oneplus13/stereo-filter.conf",
+    "usr/libexec/oneplus13-stereo-orientation.py",
+    "usr/libexec/oneplus13-stereo-session.py",
+    "usr/libexec/oneplus13-ram-desktop-volume-check.py",
+    "usr/lib/oneplus13-audio/desktop-bindings.json",
     # Legacy libexec bringup scripts.
     "usr/libexec/oneplus13-runtime-guard",
     "usr/libexec/oneplus13-runtime-usb",
