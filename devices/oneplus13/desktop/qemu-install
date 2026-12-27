@@ -21,7 +21,7 @@ echo ONEPLUS13_QEMU_SYSTEMD_CHECK_STARTED
 [ "$(cat /usr/lib/oneplus13-desktop/kernel-release)" = "$(uname -r)" ]
 systemctl is-active oneplus13-ram-guard.service oneplus13-ram-deadline.timer NetworkManager.service dbus.service
 test -f /run/evidence/systemd-alive.txt
-awk -F: '$1 == "root" {if ($2 !~ /^[!*]/) exit 1; found=1} END {if (!found) exit 1}' /etc/shadow
+awk -F: '$1 == "root" {if ($2 == "" || $2 ~ /^[!*]/) exit 1; found=1} END {if (!found) exit 1}' /etc/shadow
 /usr/bin/gnome-shell --version
 systemctl show gdm3.service -p ActiveState -p SubState
 # Exercise the actual rootfs kmod and full indexes only in dummy-virt.

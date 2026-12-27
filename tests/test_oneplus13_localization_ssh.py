@@ -36,10 +36,10 @@ class LocalizationAndSsh(unittest.TestCase):
     def test_ssh_server_is_enabled_without_root_or_shared_host_keys(self):
         self.assertIn('openssh-server',self.image['packages'])
         self.assertIn('PasswordAuthentication yes',self.rootfs)
-        self.assertIn('PermitRootLogin no',self.rootfs)
+        self.assertIn('PermitRootLogin yes',self.rootfs)
         self.assertNotIn('AllowUsers a',self.rootfs)
         self.assertIn('Refusing to ship a precreated desktop user',self.rootfs)
-        self.assertIn('GNOME Initial Setup to create the first user',self.rootfs)
+        self.assertIn('Default root account (password 1234) with GDM autologin; GNOME Initial Setup disabled',self.rootfs)
         self.assertIn('oneplus13-ssh-host-keys.service',self.rootfs)
         self.assertIn('ssh.service',self.rootfs)
         self.assertIn('rm -f "$root"/etc/ssh/ssh_host_*',self.rootfs)

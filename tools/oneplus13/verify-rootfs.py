@@ -58,8 +58,8 @@ def main():
     if read('etc/machine-id').strip():
         raise SystemExit('Machine identity was embedded into image')
     root = next(line for line in read('etc/shadow').decode().splitlines() if line.startswith('root:'))
-    if not root.split(':')[1].startswith(('!', '*')):
-        raise SystemExit('Root account is not locked')
+    if not root.split(':')[1] or root.split(':')[1].startswith(('!', '*')):
+        raise SystemExit('Root account must be unlocked with a password')
     passwd = read('etc/passwd').decode().splitlines()
     if any(1000 <= int(line.split(':')[2]) < 60000 for line in passwd if line):
         raise SystemExit('A regular user was precreated in the rootfs')
@@ -67,8 +67,9 @@ def main():
     if initial_setup[:5] != b'\x7fELF\x02' or struct.unpack_from('<H', initial_setup, 18)[0] != 183:
         raise SystemExit('GNOME first-user setup binary missing or wrong architecture')
     gdm_config=read('etc/gdm3/custom.conf').decode()
-    if '[daemon]' not in gdm_config or 'InitialSetupEnable=true' not in gdm_config:
-        raise SystemExit('GDM first-user setup is not explicitly enabled')
+    if ('[daemon]' not in gdm_config or 'InitialSetupEnable=false' not in gdm_config or
+            'AutomaticLoginEnable=true' not in gdm_config or 'AutomaticLogin=root' not in gdm_config):
+        raise SystemExit('GDM root autologin with InitialSetup disabled is not configured')
     environment=read('etc/environment').decode().splitlines()
     if [line for line in environment if line.startswith('GSK_RENDERER=')] != ['GSK_RENDERER=gl']:
         raise SystemExit('Full desktop must select the measured GTK GL renderer')
@@ -140,7 +141,7 @@ def main():
         'checks': ['all downloaded SHA256SUMS', 'manifest sizes/hashes', 'all package architectures',
                    ('full Ubuntu Desktop metapackages and required runtime packages' if profile=='full'
                     else 'diagnostic runtime packages and actual Dock files; full desktop omitted'),
-                   'locked root, no precreated desktop user, enabled GDM first-user setup, and empty machine-id',
+                   'unlocked root account, disabled GNOME Initial Setup with root autologin, and empty machine-id',
                    'actual desktop/WiFi/Bluetooth ARM64 ELF binaries',
                    'supplicant and OBEX D-Bus/systemd activation contracts', 'actual Ubuntu os-release']}
     args.report.parent.mkdir(parents=True, exist_ok=True)

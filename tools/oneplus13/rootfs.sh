@@ -120,14 +120,34 @@ GSK_RENDERER=gl
 CLUTTER_PAINT=disable-clipped-redraws
 EOF
 gdm_conf="$root/etc/gdm3/custom.conf"
-if grep -Eq '^[[:space:]]*#?[[:space:]]*InitialSetupEnable[[:space:]]*=' "$gdm_conf"; then
-  sed -i -E 's/^[[:space:]]*#?[[:space:]]*InitialSetupEnable[[:space:]]*=.*/InitialSetupEnable=true/' "$gdm_conf"
-elif grep -q '^\[daemon\]' "$gdm_conf"; then
-  sed -i '/^\[daemon\]/a InitialSetupEnable=true' "$gdm_conf"
-else
-  printf '\n[daemon]\nInitialSetupEnable=true\n' >> "$gdm_conf"
-fi
-grep -q '^InitialSetupEnable=true$' "$gdm_conf"
+python3 - "$gdm_conf" <<'PY'
+import configparser, io, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+cfg = configparser.ConfigParser(interpolation=None)
+cfg.optionxform = str
+cfg.read_string(path.read_text())
+if not cfg.has_section('daemon'):
+    cfg.add_section('daemon')
+for key in list(cfg['daemon']):
+    if key.lower() in ('initialsetupenable', 'automaticloginenable', 'automaticlogin'):
+        cfg.remove_option('daemon', key)
+cfg.set('daemon', 'InitialSetupEnable', 'false')
+cfg.set('daemon', 'AutomaticLoginEnable', 'true')
+cfg.set('daemon', 'AutomaticLogin', 'root')
+buf = io.StringIO()
+cfg.write(buf, space_around_delimiters=False)
+path.write_text(buf.getvalue())
+PY
+grep -q '^InitialSetupEnable=false$' "$gdm_conf"
+grep -q '^AutomaticLoginEnable=true$' "$gdm_conf"
+grep -q '^AutomaticLogin=root$' "$gdm_conf"
+for pam_file in "$root/etc/pam.d/gdm-password" "$root/etc/pam.d/gdm-autologin"; do
+  if [[ -f "$pam_file" ]]; then
+    sed -i -E 's/^([[:space:]]*auth[[:space:]].*pam_succeed_if\.so.*user[[:space:]]*!=[[:space:]]*root)/#\1/' "$pam_file"
+  fi
+done
+install -d -m 0700 "$root/root/.config"
+printf 'yes\n' > "$root/root/.config/gnome-initial-setup-done"
 echo oneplus13-linux > "$root/etc/hostname"
 printf '127.0.0.1 localhost\n127.0.1.1 oneplus13-linux\n::1 localhost ip6-localhost\n' > "$root/etc/hosts"
 mkdir -p "$root/etc/systemd/system" "$root/etc/systemd/logind.conf.d"
@@ -142,7 +162,7 @@ EOF
 for unit in sleep.target suspend.target hibernate.target hybrid-sleep.target; do
   ln -sfn /dev/null "$root/etc/systemd/system/$unit"
 done
-chroot "$root" passwd -l root
+echo 'root:1234' | chroot "$root" chpasswd
 # Supply the real engine and both firewall frontends, but do not create a
 # docker0 bridge or modify the phone's forwarding policy during qualification.
 # The owner can start docker.service explicitly in the RAM desktop.
@@ -157,7 +177,7 @@ cat > "$root/etc/ssh/sshd_config.d/60-oneplus13.conf" <<'EOF'
 PasswordAuthentication yes
 KbdInteractiveAuthentication no
 PubkeyAuthentication yes
-PermitRootLogin no
+PermitRootLogin yes
 EOF
 cat > "$root/usr/lib/systemd/system/oneplus13-ssh-host-keys.service" <<'EOF'
 [Unit]
@@ -243,7 +263,7 @@ if [[ $profile == full ]]; then
 fi
 test -x "$root/usr/bin/resources"
 test -x "$root/usr/bin/gnome-system-monitor"
-grep -qx 'PermitRootLogin no' "$root/etc/ssh/sshd_config.d/60-oneplus13.conf"
+grep -qx 'PermitRootLogin yes' "$root/etc/ssh/sshd_config.d/60-oneplus13.conf"
 ! grep -q '^AllowUsers ' "$root/etc/ssh/sshd_config.d/60-oneplus13.conf"
 if awk -F: '$3 >= 1000 && $3 < 60000 { found=1 } END { exit found ? 0 : 1 }' "$root/etc/passwd"; then
   echo 'Refusing to ship a precreated desktop user' >&2
@@ -291,7 +311,7 @@ cp "$profile_file" "$dest/ubuntu-source.json"
 cp docs/oneplus13/README.md "$dest/README.md"
 test -z "$(unsquashfs -cat "$dest/rootfs.squashfs" etc/machine-id)"
 unsquashfs -cat "$dest/rootfs.squashfs" etc/shadow | \
-  awk -F: '$1 == "root" { if ($2 !~ /^[!*]/) exit 1; found=1 } END { if (!found) exit 1 }'
+  awk -F: '$1 == "root" { if ($2 == "" || $2 ~ /^[!*]/) exit 1; found=1 } END { if (!found) exit 1 }'
 python3 - "$dest" <<'PY'
 import hashlib,json,pathlib,subprocess,sys
 out=pathlib.Path(sys.argv[1])
@@ -299,7 +319,7 @@ sha=lambda p:hashlib.file_digest(p.open('rb'),'sha256').hexdigest()
 result={'status':'OFFLINE_ROOTFS_BUILD_NOT_DEVICE_TESTED','hardware_tested':False,
  'integration_commit':subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
  'desktop_profile':json.loads((out/'ubuntu-source.json').read_text())['desktop_profile'],
- 'user_account':'No precreated user or autologin; GDM launches GNOME Initial Setup to create the first user',
+ 'user_account':'Default root account (password 1234) with GDM autologin; GNOME Initial Setup disabled',
  'kernel_modules':'Delivered separately with the matching kernel artifact',
  'files':{p.name:{'sha256':sha(p),'size':p.stat().st_size} for p in sorted(out.iterdir()) if p.is_file()}}
 (out/'manifest.json').write_text(json.dumps(result,indent=2)+'\n')

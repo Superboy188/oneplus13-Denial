@@ -94,8 +94,8 @@ def main():
         raise ValueError("A normal account is present in the installation image")
     if contents("etc/machine-id").strip():
         raise ValueError("A machine identity is present in the installation image")
-    if b"InitialSetupEnable=true" not in contents("etc/gdm3/custom.conf"):
-        raise ValueError("GNOME first setup is disabled")
+    if b"InitialSetupEnable=false" not in contents("etc/gdm3/custom.conf"):
+        raise ValueError("GNOME first setup is not disabled")
     if b"CLUTTER_PAINT=disable-clipped-redraws" not in contents("etc/environment"):
         raise ValueError("The accepted GPU redraw setting is missing")
     payload = boot_sections((out / "boot.img").read_bytes())
@@ -103,7 +103,7 @@ def main():
              for path in sorted(out.rglob("*")) if path.is_file()}
     result = {"scope": "ONEPLUS13_CLEAN_PERSISTENT_AB_INSTALL", "source_commit": commit,
               "kernel_release": manifest["kernel_release"], "normal_users": 0,
-              "first_setup": "GNOME Initial Setup", "hardware_revalidation_required": True,
+              "first_setup": "Disabled (root autologin)", "hardware_revalidation_required": True,
               "kernel_sha256": hashlib.sha256(payload["kernel"]).hexdigest(), "files": files}
     (out / "manifest.json").write_text(json.dumps(result, indent=2) + "\n")
     files["manifest.json"] = sha256(out / "manifest.json")

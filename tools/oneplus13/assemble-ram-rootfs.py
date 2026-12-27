@@ -108,7 +108,7 @@ def main():
         assert os.readlink(root/'etc/systemd/system/suspend.target')=='/dev/null'
         assert not any(line.startswith('a:') for line in (root/'etc/passwd').read_text().splitlines())
         shadow=next(s.split(':')[1] for s in (root/'etc/shadow').read_text().splitlines() if s.startswith('root:'))
-        assert shadow.startswith(('!','*'))
+        assert shadow and not shadow.startswith(('!','*'))
         image=out/'rootfs.squashfs'
         logs['mksquashfs']=run(['mksquashfs',root,image,'-noappend','-comp','zstd',
             '-Xcompression-level','15','-processors','2','-mkfs-time','0','-all-time','0','-no-progress'])
