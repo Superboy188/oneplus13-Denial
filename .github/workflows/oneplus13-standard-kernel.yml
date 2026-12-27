@@ -1,0 +1,57 @@
+name: OnePlus 13 Standard Kernel (Kernel Only)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oneplus13-standard-kernel-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  standard-kernel:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            ccache rsync device-tree-compiler cpio kmod zstd
+      - name: Restore kernel ccache
+        id: kernel-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ccache
+          key: oneplus13-source-${{ runner.arch }}-${{ hashFiles('devices/oneplus13/**') }}
+          restore-keys: |
+            oneplus13-source-${{ runner.arch }}-
+            oneplus13-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -p 'test_oneplus13*.py' -v
+      - name: Build kernel and modules
+        env:
+          CCACHE_MAXSIZE: 3G
+        run: bash tools/oneplus13/source-image.sh kernel
+      - name: Save kernel ccache
+        if: always() && !cancelled() && steps.kernel-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/ccache
+          key: ${{ steps.kernel-cache.outputs.cache-primary-key }}
+      - name: Build decoupled standard-Linux boot images
+        run: python3 tools/oneplus13/build-standard-boot.py --kernel-dir out/oneplus13 --output out/oneplus13-standard-kernel
+      - name: Upload standard kernel boot images
+        uses: actions/upload-artifact@v4
+        with:
+          name: oneplus13-standard-kernel-${{ github.sha }}
+          path: out/oneplus13-standard-kernel/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30

@@ -1,0 +1,258 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Decoupled standard-Linux initramfs for OnePlus 13 (SM8750).
+# Works with any clean Ubuntu / Arch Linux ARM / Denial Mobile rootfs (ext4 or
+# RAMOS squashfs) without rootfs-kernel hash locks or modprobe blacklists.
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+mount -t devtmpfs devtmpfs /dev || exit 1
+mount -t proc proc /proc || exit 1
+mount -t sysfs sysfs /sys || exit 1
+mount -t tmpfs tmpfs /run || exit 1
+mount -t tmpfs tmpfs /tmp || exit 1
+mkdir -p /dev/pts /sys/kernel/config /run/evidence /newroot
+mount -t devpts devpts /dev/pts
+mount -t configfs configfs /sys/kernel/config
+
+echo 'ONEPLUS13_STANDARD_INIT_STARTED'
+
+ram_mode=0
+root_spec='PARTLABEL=linux_rootfs'
+for arg in $(cat /proc/cmdline); do
+    case "$arg" in
+        oneplus13.ram=1) ram_mode=1 ;;
+        oneplus13.root=*|root=*) root_spec=${arg#*=} ;;
+    esac
+done
+
+usb_ready=0
+setup_usb() {
+    [ "$usb_ready" = 1 ] && return 0
+    g=/sys/kernel/config/usb_gadget/oneplus13
+    mkdir -p "$g"
+    echo 0x1d6b > "$g/idVendor"
+    echo 0x0104 > "$g/idProduct"
+    echo 0x0200 > "$g/bcdUSB"
+    mkdir -p "$g/strings/0x409"
+    echo 'oneplus13-standard' > "$g/strings/0x409/serialnumber"
+    echo 'OnePlus 13 Linux' > "$g/strings/0x409/manufacturer"
+    echo 'USB NCM and ACM' > "$g/strings/0x409/product"
+    mkdir -p "$g/configs/c.1/strings/0x409"
+    echo 'NCM + ACM' > "$g/configs/c.1/strings/0x409/configuration"
+    echo 250 > "$g/configs/c.1/MaxPower"
+    mkdir -p "$g/functions/ncm.usb0" "$g/functions/acm.usb0"
+    echo 02:13:00:00:00:01 > "$g/functions/ncm.usb0/dev_addr"
+    echo 02:13:00:00:00:02 > "$g/functions/ncm.usb0/host_addr"
+    ln -sf "$g/functions/ncm.usb0" "$g/configs/c.1/"
+    ln -sf "$g/functions/acm.usb0" "$g/configs/c.1/"
+    udc=
+    i=0
+    while [ "$i" -lt 20 ]; do
+        set -- /sys/class/udc/*
+        if [ -e "$1" ]; then udc=${1##*/}; break; fi
+        i=$((i + 1))
+        sleep 1
+    done
+    if [ -n "$udc" ]; then
+        echo "$udc" > "$g/UDC"
+        ip link set usb0 up
+        ip address add 172.16.13.1/24 dev usb0 2>/dev/null || true
+        printf 'start 172.16.13.2\nend 172.16.13.2\ninterface usb0\noption subnet 255.255.255.0\nlease_file /run/udhcpd.leases\n' > /run/udhcpd.conf
+        udhcpd /run/udhcpd.conf
+        usb_ready=1
+    fi
+}
+
+rescue_shell() {
+    echo "ONEPLUS13_STANDARD_RESCUE: $1"
+    dmesg > /run/evidence/dmesg.txt 2>/dev/null || true
+    setup_usb || true
+    telnetd -l /bin/sh -p 23 2>/dev/null || true
+    httpd -p 8080 -h /run/evidence 2>/dev/null || true
+    while :; do sleep 60; done
+}
+
+protect_storage_ro() {
+    for disk in /sys/class/block/*; do
+        [ -e "$disk" ] || continue
+        name=${disk##*/}
+        case "$name" in loop*|ram*|zram*) continue ;; esac
+        [ -e "/dev/$name" ] || continue
+        blockdev --setro "/dev/$name" 2>/dev/null || true
+    done
+}
+
+find_part() {
+    spec=$1
+    case "$spec" in
+        /dev/*)
+            [ -b "$spec" ] && { printf '%s\n' "$spec"; return 0; }
+            return 1
+            ;;
+        PARTLABEL=*)
+            wanted=${spec#PARTLABEL=}
+            if [ -e "/dev/disk/by-partlabel/$wanted" ]; then
+                readlink -f "/dev/disk/by-partlabel/$wanted"
+                return 0
+            fi
+            for uevent in /sys/class/block/*/uevent; do
+                [ -e "$uevent" ] || continue
+                grep -qx "PARTNAME=$wanted" "$uevent" || continue
+                disk=${uevent%/uevent}
+                printf '/dev/%s\n' "${disk##*/}"
+                return 0
+            done
+            return 1
+            ;;
+    esac
+    return 1
+}
+
+start_adsp() {
+    for rp in /sys/class/remoteproc/remoteproc*; do
+        [ -e "$rp/name" ] || continue
+        case "$(cat "$rp/name" 2>/dev/null || true)" in
+            *adsp*)
+                if [ "$(cat "$rp/state" 2>/dev/null || true)" = offline ]; then
+                    echo start > "$rp/state" 2>/dev/null || true
+                fi
+                ;;
+        esac
+    done
+}
+
+install_kernel_modules() {
+    krel=$(uname -r)
+    [ -f /op13-modules.tar.gz ] || return 0
+    if [ "$ram_mode" = 1 ]; then
+        mkdir -p /newroot/usr/lib/modules
+        tar -xzf /op13-modules.tar.gz -C /newroot/usr
+    else
+        mkdir -p /newroot/run/op13-modules
+        tar -xzf /op13-modules.tar.gz -C /newroot/run/op13-modules
+        if [ -d "/newroot/run/op13-modules/lib/modules/$krel" ]; then
+            if [ -L /newroot/lib ] && [ "$(readlink /newroot/lib)" = "usr/lib" ]; then
+                target="/newroot/usr/lib/modules/$krel"
+            elif [ -d /newroot/usr/lib/modules ]; then
+                target="/newroot/usr/lib/modules/$krel"
+            else
+                target="/newroot/lib/modules/$krel"
+            fi
+            mkdir -p "$target"
+            mount --bind "/newroot/run/op13-modules/lib/modules/$krel" "$target"
+        fi
+    fi
+}
+
+enable_standard_udev() {
+    # Disable legacy modprobe blacklists so standard udev autoloads all drivers.
+    for bl in \
+        /newroot/etc/modprobe.d/91-oneplus13-unreviewed-peripherals.conf \
+        /newroot/etc/modprobe.d/92-oneplus13-manual-bringup.conf; do
+        [ -e "$bl" ] || continue
+        if [ "$ram_mode" = 1 ]; then
+            rm -f "$bl"
+        else
+            mount --bind /dev/null "$bl" 2>/dev/null || true
+        fi
+    done
+
+    # Neutralize legacy hash-locked systemd units via runtime overrides so
+    # both existing OnePlus 13 Ubuntu rootfs and clean distro rootfs boot cleanly.
+    units=/newroot/run/systemd/system
+    mkdir -p "$units"
+    for svc in \
+        oneplus13-firstboot-hardware.service \
+        oneplus13-persistent-hardware.service \
+        oneplus13-persistent-peripherals.service \
+        oneplus13-ram-guard.service \
+        oneplus13-ram-deadline.service; do
+        cat > "$units/$svc" <<'EOF'
+[Unit]
+Description=Disabled legacy bringup wrapper (standard udev active)
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+EOF
+    done
+}
+
+if [ "$ram_mode" = 1 ]; then
+    protect_storage_ro
+    setup_usb
+    [ "$usb_ready" = 1 ] || rescue_shell "USB gadget failed"
+    telnetd -l /bin/sh -p 23 2>/dev/null || true
+
+    # Wait up to 120s for serve-rootfs.py on 172.16.13.2:8000, then pull all parts.
+    image=/run/rootfs.squashfs
+    : > "$image"
+    got_first=0
+    for _ in $(seq 1 60); do
+        if wget -q -T 5 -O /run/rootfs.part "http://172.16.13.2:8000/oneplus13-rootfs.parts/part0000"; then
+            if [ -s /run/rootfs.part ]; then
+                cat /run/rootfs.part >> "$image"
+                rm -f /run/rootfs.part
+                got_first=1
+                break
+            fi
+        fi
+        rm -f /run/rootfs.part
+        sleep 2
+    done
+    [ "$got_first" = 1 ] || rescue_shell "Timed out waiting for http://172.16.13.2:8000/oneplus13-rootfs.parts/part0000"
+
+    index=1
+    while :; do
+        part=$(printf 'part%04d' "$index")
+        if ! wget -q -T 30 -O /run/rootfs.part "http://172.16.13.2:8000/oneplus13-rootfs.parts/$part"; then
+            rm -f /run/rootfs.part
+            break
+        fi
+        [ -s /run/rootfs.part ] || { rm -f /run/rootfs.part; break; }
+        cat /run/rootfs.part >> "$image"
+        rm -f /run/rootfs.part
+        index=$((index + 1))
+    done
+
+    mkdir -p /run/rootfs.ro /run/rootfs.rw /run/rootfs.wk
+    mount -t squashfs -o ro,loop "$image" /run/rootfs.ro || rescue_shell "Failed to mount squashfs"
+    mount -t overlay overlay -o lowerdir=/run/rootfs.ro,upperdir=/run/rootfs.rw,workdir=/run/rootfs.wk /newroot || rescue_shell "Failed to mount overlayfs"
+else
+    rootdev=
+    for _ in $(seq 1 20); do
+        rootdev=$(find_part "$root_spec") && [ -b "$rootdev" ] && break
+        sleep 1
+    done
+    [ -b "$rootdev" ] || rescue_shell "Root device not found: $root_spec"
+    mount -t ext4 -o rw,noatime "$rootdev" /newroot || rescue_shell "Failed to mount $rootdev"
+fi
+
+for dir in dev proc sys run tmp; do
+    mkdir -p "/newroot/$dir"
+done
+mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /newroot/run
+mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /newroot/tmp
+if [ "$ram_mode" = 1 ]; then
+    mkdir -p /newroot/run/oneplus13
+    : > /newroot/run/oneplus13/ram-session
+fi
+
+install_kernel_modules
+enable_standard_udev
+start_adsp
+
+init_bin=
+for candidate in /sbin/init /usr/lib/systemd/systemd /lib/systemd/systemd; do
+    if [ -x "/newroot$candidate" ] || [ -L "/newroot$candidate" ]; then
+        init_bin=$candidate
+        break
+    fi
+done
+[ -n "$init_bin" ] || rescue_shell "No /sbin/init or systemd found in rootfs"
+
+mount --move /dev /newroot/dev
+mount --move /proc /newroot/proc
+mount --move /sys /newroot/sys
+exec switch_root /newroot "$init_bin"
+rescue_shell "switch_root failed"
