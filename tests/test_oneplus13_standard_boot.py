@@ -119,6 +119,32 @@ class StandardBootTests(unittest.TestCase):
         self.assertIn("regulator-boot-on", node)
         self.assertIn("regulator-always-on", node)
 
+    def test_extract_mkbootimg_and_make_boot_image_e2e(self):
+        import json
+        from common import boot_sections
+        qdata = TOOLS.parents[1] / "devices/oneplus13/qualified-data"
+        geometry = json.loads((qdata / "boot-geometry.json").read_text())
+        dtb = std_boot.harden_standard_dtb((qdata / "calibrated.dtb").read_bytes())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mkbootimg = std_boot.extract_mkbootimg(root / "mk")
+            self.assertTrue(mkbootimg.is_file())
+            kernel_gz = root / "Image.gz"
+            kernel_gz.write_bytes(gzip.compress(b"fake-kernel", mtime=0))
+            ramdisk_gz = root / "initramfs.cpio.gz"
+            ramdisk_gz.write_bytes(gzip.compress(b"fake-ramdisk", mtime=0))
+            out_img = root / "boot-ram-standard.img"
+            std_boot.make_boot_image(
+                mkbootimg, kernel_gz, ramdisk_gz, dtb,
+                "rdinit=/init fw_devlink=on oneplus13.ram=1",
+                out_img, geometry,
+            )
+            self.assertTrue(out_img.is_file())
+            sections = boot_sections(out_img.read_bytes())
+            self.assertEqual(sections["kernel"], kernel_gz.read_bytes())
+            self.assertEqual(sections["ramdisk"], ramdisk_gz.read_bytes())
+            self.assertIn(b"fw_devlink=on", sections["dtb"])
+
 
 if __name__ == "__main__":
     unittest.main()

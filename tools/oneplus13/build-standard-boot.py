@@ -53,8 +53,8 @@ def build_standard_initramfs(base_initramfs: Path, modules_tar: Path) -> bytes:
 
 
 def extract_mkbootimg(cache_dir: Path) -> Path:
-    source = json.loads((REPO / "devices/oneplus13/source.json").read_text())
-    mk = source["mkbootimg.py"]
+    source = json.loads((REPO / "kernel/source.json").read_text())
+    mk = source["tool_inputs"]["mkbootimg.py"]
     archive = REPO / mk["bundled_archive"]
     if sha256(archive) != mk["archive_sha256"]:
         raise RuntimeError("mkbootimg archive checksum mismatch")

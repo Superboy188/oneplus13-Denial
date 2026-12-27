@@ -243,6 +243,7 @@ jobs:
         if: inputs.desktop_profile == 'full'
         run: |
           sudo python3 tools/oneplus13/build-standard-rootfs.py --input out/oneplus13-complete-image/rootfs.squashfs --output out/oneplus13-standard-image
+          sudo chown -R "$(id -u):$(id -g)" out/oneplus13-standard-image
           python3 tools/oneplus13/build-standard-boot.py --kernel-dir out/oneplus13 --output out/oneplus13-standard-boot
           cp out/oneplus13-standard-boot/boot-standard.img out/oneplus13-standard-boot/boot-ram-standard.img out/oneplus13-standard-image/
           (cd out/oneplus13-standard-image && sha256sum rootfs.squashfs boot-standard.img boot-ram-standard.img > SHA256SUMS)
