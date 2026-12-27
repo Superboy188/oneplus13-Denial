@@ -133,21 +133,27 @@ for key in list(cfg['daemon']):
         cfg.remove_option('daemon', key)
 cfg.set('daemon', 'InitialSetupEnable', 'false')
 cfg.set('daemon', 'AutomaticLoginEnable', 'true')
-cfg.set('daemon', 'AutomaticLogin', 'root')
+cfg.set('daemon', 'AutomaticLogin', 'superboy')
 buf = io.StringIO()
 cfg.write(buf, space_around_delimiters=False)
 path.write_text(buf.getvalue())
 PY
 grep -q '^InitialSetupEnable=false$' "$gdm_conf"
 grep -q '^AutomaticLoginEnable=true$' "$gdm_conf"
-grep -q '^AutomaticLogin=root$' "$gdm_conf"
-for pam_file in "$root/etc/pam.d/gdm-password" "$root/etc/pam.d/gdm-autologin"; do
-  if [[ -f "$pam_file" ]]; then
-    sed -i -E 's/^([[:space:]]*auth[[:space:]].*pam_succeed_if\.so.*user[[:space:]]*!=[[:space:]]*root)/#\1/' "$pam_file"
+grep -q '^AutomaticLogin=superboy$' "$gdm_conf"
+chroot "$root" useradd -m -u 1000 -s /bin/bash -G sudo,adm,audio,video superboy
+for grp in plugdev netdev; do
+  if chroot "$root" getent group "$grp" >/dev/null 2>&1; then
+    chroot "$root" usermod -aG "$grp" superboy
   fi
 done
-install -d -m 0700 "$root/root/.config"
-printf 'yes\n' > "$root/root/.config/gnome-initial-setup-done"
+printf 'root:1234\nsuperboy:1234\n' | chroot "$root" chpasswd
+install -d -m 0750 "$root/etc/sudoers.d"
+printf 'superboy ALL=(ALL) NOPASSWD:ALL\n' > "$root/etc/sudoers.d/90-superboy"
+chmod 0440 "$root/etc/sudoers.d/90-superboy"
+install -d -m 0700 "$root/home/superboy/.config"
+printf 'yes\n' > "$root/home/superboy/.config/gnome-initial-setup-done"
+chroot "$root" chown -R 1000:1000 /home/superboy/.config
 echo oneplus13-linux > "$root/etc/hostname"
 printf '127.0.0.1 localhost\n127.0.1.1 oneplus13-linux\n::1 localhost ip6-localhost\n' > "$root/etc/hosts"
 mkdir -p "$root/etc/systemd/system" "$root/etc/systemd/logind.conf.d"
@@ -162,7 +168,6 @@ EOF
 for unit in sleep.target suspend.target hibernate.target hybrid-sleep.target; do
   ln -sfn /dev/null "$root/etc/systemd/system/$unit"
 done
-echo 'root:1234' | chroot "$root" chpasswd
 # Supply the real engine and both firewall frontends, but do not create a
 # docker0 bridge or modify the phone's forwarding policy during qualification.
 # The owner can start docker.service explicitly in the RAM desktop.
@@ -265,8 +270,8 @@ test -x "$root/usr/bin/resources"
 test -x "$root/usr/bin/gnome-system-monitor"
 grep -qx 'PermitRootLogin yes' "$root/etc/ssh/sshd_config.d/60-oneplus13.conf"
 ! grep -q '^AllowUsers ' "$root/etc/ssh/sshd_config.d/60-oneplus13.conf"
-if awk -F: '$3 >= 1000 && $3 < 60000 { found=1 } END { exit found ? 0 : 1 }' "$root/etc/passwd"; then
-  echo 'Refusing to ship a precreated desktop user' >&2
+if ! awk -F: '$3 >= 1000 && $3 < 60000 { count++; if ($1 != "superboy" || $3 != 1000) bad=1 } END { exit (count == 1 && !bad) ? 0 : 1 }' "$root/etc/passwd"; then
+  echo 'Expected only default desktop user superboy (UID 1000)' >&2
   exit 1
 fi
 test -x "$root/usr/sbin/gdm3"
@@ -319,7 +324,7 @@ sha=lambda p:hashlib.file_digest(p.open('rb'),'sha256').hexdigest()
 result={'status':'OFFLINE_ROOTFS_BUILD_NOT_DEVICE_TESTED','hardware_tested':False,
  'integration_commit':subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
  'desktop_profile':json.loads((out/'ubuntu-source.json').read_text())['desktop_profile'],
- 'user_account':'Default root account (password 1234) with GDM autologin; GNOME Initial Setup disabled',
+ 'user_account':'Default user superboy (UID 1000, password 1234) with GDM autologin; root SSH enabled (password 1234); GNOME Initial Setup disabled',
  'kernel_modules':'Delivered separately with the matching kernel artifact',
  'files':{p.name:{'sha256':sha(p),'size':p.stat().st_size} for p in sorted(out.iterdir()) if p.is_file()}}
 (out/'manifest.json').write_text(json.dumps(result,indent=2)+'\n')

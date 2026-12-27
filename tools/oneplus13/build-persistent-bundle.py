@@ -89,9 +89,11 @@ def main():
     run("git", "archive", "--format=tar.gz", "--output=" + str(out / "integration-source.tar.gz"), commit)
     def contents(name):
         return subprocess.check_output(["unsquashfs", "-cat", str(out / "rootfs.squashfs"), name])
-    if any(row and 1000 <= int(row.split(":")[2]) < 60000
-           for row in contents("etc/passwd").decode().splitlines()):
-        raise ValueError("A normal account is present in the installation image")
+    ordinary = [(row.split(":")[0], int(row.split(":")[2]))
+                for row in contents("etc/passwd").decode().splitlines()
+                if row and 1000 <= int(row.split(":")[2]) < 60000]
+    if ordinary != [("superboy", 1000)]:
+        raise ValueError(f"Expected only default desktop user superboy (UID 1000), found: {ordinary}")
     if contents("etc/machine-id").strip():
         raise ValueError("A machine identity is present in the installation image")
     if b"InitialSetupEnable=false" not in contents("etc/gdm3/custom.conf"):
@@ -102,8 +104,8 @@ def main():
     files = {path.relative_to(out).as_posix(): sha256(path)
              for path in sorted(out.rglob("*")) if path.is_file()}
     result = {"scope": "ONEPLUS13_CLEAN_PERSISTENT_AB_INSTALL", "source_commit": commit,
-              "kernel_release": manifest["kernel_release"], "normal_users": 0,
-              "first_setup": "Disabled (root autologin)", "hardware_revalidation_required": True,
+              "kernel_release": manifest["kernel_release"], "normal_users": 1,
+              "first_setup": "Disabled (superboy autologin)", "hardware_revalidation_required": True,
               "kernel_sha256": hashlib.sha256(payload["kernel"]).hexdigest(), "files": files}
     (out / "manifest.json").write_text(json.dumps(result, indent=2) + "\n")
     files["manifest.json"] = sha256(out / "manifest.json")
