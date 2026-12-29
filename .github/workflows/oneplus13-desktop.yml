@@ -1,4 +1,4 @@
-name: OnePlus 13 RAM GNOME handoff
+name: OnePlus 13 legacy GNOME RAM handoff
 
 on:
   push:
@@ -11,8 +11,8 @@ on:
         default: '39809729390'
         required: false
       rootfs-artifact-name:
-        description: Exact verified base rootfs artifact name
-        default: oneplus13-ubuntu-26.04.1-gnome-a0ca88ee403a719be4333502bae78997066a2b6f
+        description: Exact base artifact name (blank selects the pinned legacy build)
+        default: ''
         required: false
       rootfs-exact:
         description: Test initramfs only using the exact verified rootfs bytes
@@ -63,7 +63,9 @@ jobs:
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
-          name: ${{ inputs.rootfs-artifact-name || 'oneplus13-ubuntu-26.04.1-gnome-a0ca88ee403a719be4333502bae78997066a2b6f' }}
+          name: ${{ inputs.rootfs-artifact-name }}
+          pattern: oneplus13-*-26.04.1-gnome-a0ca88ee403a719be4333502bae78997066a2b6f
+          merge-multiple: true
           run-id: ${{ inputs.rootfs-run-id || '39809729390' }}
           github-token: ${{ github.token }}
           path: out/oneplus13-desktop-base

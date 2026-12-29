@@ -1,4 +1,4 @@
-name: OnePlus 13 Ubuntu GNOME rootfs
+name: OnePlus 13 legacy GNOME rootfs
 
 on:
   push:
@@ -28,7 +28,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y squashfs-tools zstd
-      - name: Build pinned Ubuntu GNOME userspace natively on ARM64
+      - name: Build pinned GNOME userspace natively on ARM64
         run: sudo bash tools/oneplus13/rootfs.sh
       - name: Check automatic WiFi failure gates without hardware
         run: python3 -m unittest discover -s tests -p test_oneplus13_automatic_wifi.py -v
@@ -41,7 +41,7 @@ jobs:
       - name: Upload rootfs and package provenance
         uses: actions/upload-artifact@v4
         with:
-          name: oneplus13-ubuntu-26.04.1-gnome-${{ github.sha }}
+          name: oneplus13-rootfs-gnome-${{ github.sha }}
           path: out/oneplus13-rootfs-artifacts/
           compression-level: 0
           retention-days: 7

@@ -1,5 +1,7 @@
-# OnePlus 13 Ubuntu
+# oneplus13-Denial
 
-本目录保存当前适配状态及必要的固件来源清单。项目入口见 [README](../../README.md)，构建见 [BUILD](../BUILD.md)，持久化安装和恢复见 [INSTALL](../INSTALL.md)。
+[打开主线 Linux 适配进度看板](progress.html#tasks) · 下载 HTML 后可离线查看、调整难度权重与筛选未原生化项目。
 
-当前镜像通过 GNOME Initial Setup 创建第一个账号。安装范围为 PJZ110、24 GB / 1 TB 参考配置。临时 RAM 镜像用于安装和诊断，正式系统使用 ext4 持久根分区及 A/B 槽位切换。
+当前在 PJZ110（24 GB / 1 TB）上以 RAM 临时引导验证 Arch Linux ARM 和 Denial Mobile。实机记录见看板，工作区实验可能先于仓库中可构建的版本。
+
+本目录还保留旧版 GNOME 记录与固件来源清单。[项目入口](../../README.md) · [旧版构建](../BUILD.md) · [旧版安装和恢复](../INSTALL.md)

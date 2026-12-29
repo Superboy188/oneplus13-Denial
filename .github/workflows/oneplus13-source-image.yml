@@ -1,4 +1,4 @@
-name: OnePlus 13 persistent Ubuntu
+name: OnePlus 13 legacy GNOME image
 on:
   workflow_dispatch:
     inputs:

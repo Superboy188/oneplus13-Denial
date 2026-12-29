@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       rootfs_run_id:
-        description: Successful Ubuntu GNOME workflow run ID (optional)
+        description: Successful legacy GNOME rootfs run ID (optional)
         required: false
         default: ''
         type: string
@@ -34,7 +34,7 @@ jobs:
         with:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.rootfs_run_id }}
-          pattern: oneplus13-ubuntu-26.04.1-gnome-*
+          pattern: oneplus13-rootfs-gnome-*
           path: out/downloaded-rootfs
           merge-multiple: true
       - run: |

@@ -70,7 +70,7 @@ jobs:
         timeout-minutes: 10
         run: |
           # The Azure HTTP mirror was measured downloading small cross-toolchain
-          # packages for minutes. Use Ubuntu's HTTPS archive in this disposable VM.
+          # packages for minutes. Use the HTTPS archive in this disposable VM.
           for file in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
             if [ -f "$file" ]; then
               sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' "$file"

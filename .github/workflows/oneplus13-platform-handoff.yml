@@ -38,7 +38,8 @@ jobs:
           path: out/exact-kernel
       - uses: actions/download-artifact@v4
         with:
-          name: oneplus13-ubuntu-26.04.1-gnome-03ecbd66a3a55c11edaa78daab4bb8d4702d9e11
+          pattern: oneplus13-*-26.04.1-gnome-03ecbd66a3a55c11edaa78daab4bb8d4702d9e11
+          merge-multiple: true
           run-id: 40212524437
           github-token: ${{ github.token }}
           path: out/exact-rootfs
@@ -69,7 +70,8 @@ jobs:
           path: out/exact-kernel
       - uses: actions/download-artifact@v4
         with:
-          name: oneplus13-ubuntu-26.04.1-gnome-03ecbd66a3a55c11edaa78daab4bb8d4702d9e11
+          pattern: oneplus13-*-26.04.1-gnome-03ecbd66a3a55c11edaa78daab4bb8d4702d9e11
+          merge-multiple: true
           run-id: 40212524437
           github-token: ${{ github.token }}
           path: out/exact-rootfs

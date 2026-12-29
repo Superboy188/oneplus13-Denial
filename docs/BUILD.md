@@ -1,8 +1,10 @@
-# 构建 OnePlus 13 Ubuntu
+# oneplus13-Denial 历史构建说明
+
+本文记录旧版 GNOME 持久化镜像的构建流程。当前 Denial Mobile 的 RAM 引导进度见[功能清单](oneplus13/progress.html#tasks)。
 
 ## GitHub Actions
 
-打开仓库 Actions，运行 **OnePlus 13 persistent Ubuntu**，选择 main、desktop_profile=full，其余选项保持 false。默认使用 GitHub 托管的 ARM64 runner。ssc、kernel、resources、rootfs、mesa 分别构建，image 任务仅接受同一工作流同一提交的产物。
+打开仓库 Actions，运行 **OnePlus 13 legacy GNOME image**，选择 main、desktop_profile=full，其余选项保持 false。默认使用 GitHub 托管的 ARM64 runner。ssc、kernel、resources、rootfs、mesa 分别构建，image 任务仅接受同一工作流同一提交的产物。
 
 完成后下载 oneplus13-persistent-提交号 artifact 并解压。目录中包含正式 boot.img、临时安装 boot-ram.img、rootfs.squashfs、persistent-overlay.tar、tools、switch、文档、manifest.json 和 SHA256SUMS。先在解压目录执行以下校验。
 

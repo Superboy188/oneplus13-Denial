@@ -1,4 +1,4 @@
-name: OnePlus 13 current image from source
+name: OnePlus 13 legacy GNOME image dispatcher
 on:
   workflow_dispatch:
     inputs:
