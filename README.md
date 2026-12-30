@@ -24,6 +24,10 @@ Actions 中标有 **legacy GNOME** 的任务仍用于早期 Ubuntu GNOME 方案�
 
 上游同步由手动工作流触发。出现分叉时工作流报错，维护者需审查后处理。OnePlus 13 的 main 独立维护。
 
+## 致谢
+
+感谢 palazik 和 [OnePlus 13 · Linux 6.18](https://github.com/palazik/op13_kernel_6.18) 的贡献者。他们在 Android Common Kernel（ACK）6.18 上逆向分析一加 13 的原厂驱动行为，移植厂商驱动，并通过 Linux 内核模块机制分阶段加载。我们在适配主线 Linux 7.4 时，参考了他们对电源轨和时钟依赖的排查记录，也借助这些驱动核对外设初始化顺序、验证设备通信协议。
+
 ## 来源与许可
 
 本项目衍生于 [yzddmr6/onepluspad-2pro-mainline](https://github.com/yzddmr6/onepluspad-2pro-mainline)。原作者及第三方文件版权声明保留。项目集成代码遵循 [GPL-2.0-only](LICENSE)，具体文件以各自声明为准。单独构建的 qbootctl 遵循 GPL-3.0-or-later。固件及校准数据遵循各自供应商条款，项目 GPL 不授予其额外使用或分发权。详情见 [NOTICE](NOTICE) 和 [许可说明](docs/LICENSES.md)。
