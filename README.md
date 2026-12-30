@@ -26,7 +26,7 @@ Actions 中标有 **legacy GNOME** 的任务仍用于早期 Ubuntu GNOME 方案�
 
 ## 致谢
 
-感谢 palazik 和 [OnePlus 13 · Linux 6.18](https://github.com/palazik/op13_kernel_6.18) 的贡献者。他们在 Android Common Kernel（ACK）6.18 上逆向分析一加 13 的原厂驱动行为，移植厂商驱动，并通过 Linux 内核模块机制分阶段加载。我们在适配主线 Linux 7.4 时，参考了他们对电源轨和时钟依赖的排查记录，也借助这些驱动核对外设初始化顺序、验证设备通信协议。
+感谢 palazik 和 [OnePlus 13 · Linux 6.18](https://github.com/palazik/op13_kernel_6.18) 的贡献者。该项目将一加 13 的厂商内核驱动移植并适配到 Android Common Kernel（ACK）6.18，并沉淀了详尽的电源、时钟与外设排查记录；我们在适配主线 Linux 7.4 时从中获得了重要参考。
 
 ## 来源与许可
 
