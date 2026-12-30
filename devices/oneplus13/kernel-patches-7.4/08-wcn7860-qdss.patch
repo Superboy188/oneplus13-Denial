@@ -1,0 +1,236 @@
+--- a/drivers/net/wireless/ath/ath12k/qmi.h
++++ b/drivers/net/wireless/ath/ath12k/qmi.h
+@@ -496,6 +496,27 @@
+ /* TODO: Need to check with MCL and FW team that data can be pointer and
+  * can be last element in structure
+  */
++#define QMI_WLANFW_QDSS_DOWNLOAD_REQ_MSG_V01_MAX_LEN	6167
++#define QMI_WLANFW_QDSS_DOWNLOAD_RESP_MSG_V01_MAX_LEN	7
++#define QMI_WLANFW_QDSS_DOWNLOAD_RESP_V01		0x0044
++#define QMI_WLANFW_QDSS_DOWNLOAD_REQ_V01			0x0044
++
++struct qmi_wlanfw_qdss_download_req_msg_v01 {
++	u8 total_size_valid;
++	u32 total_size;
++	u8 seg_id_valid;
++	u32 seg_id;
++	u8 data_valid;
++	u32 data_len;
++	u8 data[QMI_WLANFW_MAX_DATA_SIZE_V01];
++	u8 end_valid;
++	u8 end;
++};
++
++struct qmi_wlanfw_qdss_download_resp_msg_v01 {
++	struct qmi_response_type_v01 resp;
++};
++
+ struct qmi_wlanfw_bdf_download_req_msg_v01 {
+ 	u8 valid;
+ 	u8 file_id_valid;
+--- a/drivers/net/wireless/ath/ath12k/qmi.c
++++ b/drivers/net/wireless/ath/ath12k/qmi.c
+@@ -1458,6 +1458,113 @@
+ 		.tlv_type	= 0x1C,
+ 		.offset		= offsetof(struct qmi_wlanfw_cap_resp_msg_v01, dev_mem),
+ 		.ei_array	= qmi_wlanfw_dev_mem_info_s_v01_ei,
++	},
++	{
++		.data_type	= QMI_EOTI,
++		.array_type	= NO_ARRAY,
++		.tlv_type	= QMI_COMMON_TLV_TYPE,
++	},
++};
++
++static const struct qmi_elem_info qmi_wlanfw_qdss_download_req_msg_v01_ei[] = {
++	{
++		.data_type	= QMI_OPT_FLAG,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u8),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x10,
++		.offset		= offsetof(struct qmi_wlanfw_qdss_download_req_msg_v01,
++					   total_size_valid),
++	},
++	{
++		.data_type	= QMI_UNSIGNED_4_BYTE,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u32),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x10,
++		.offset		= offsetof(struct qmi_wlanfw_qdss_download_req_msg_v01,
++					   total_size),
++	},
++	{
++		.data_type	= QMI_OPT_FLAG,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u8),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x11,
++		.offset		= offsetof(struct qmi_wlanfw_qdss_download_req_msg_v01,
++					   seg_id_valid),
++	},
++	{
++		.data_type	= QMI_UNSIGNED_4_BYTE,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u32),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x11,
++		.offset		= offsetof(struct qmi_wlanfw_qdss_download_req_msg_v01,
++					   seg_id),
++	},
++	{
++		.data_type	= QMI_OPT_FLAG,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u8),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x12,
++		.offset		= offsetof(struct qmi_wlanfw_qdss_download_req_msg_v01,
++					   data_valid),
++	},
++	{
++		.data_type	= QMI_DATA_LEN,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u16),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x12,
++		.offset		= offsetof(struct qmi_wlanfw_qdss_download_req_msg_v01,
++					   data_len),
++	},
++	{
++		.data_type	= QMI_UNSIGNED_1_BYTE,
++		.elem_len	= QMI_WLANFW_MAX_DATA_SIZE_V01,
++		.elem_size	= sizeof(u8),
++		.array_type	= VAR_LEN_ARRAY,
++		.tlv_type	= 0x12,
++		.offset		= offsetof(struct qmi_wlanfw_qdss_download_req_msg_v01,
++					   data),
++	},
++	{
++		.data_type	= QMI_OPT_FLAG,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u8),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x13,
++		.offset		= offsetof(struct qmi_wlanfw_qdss_download_req_msg_v01,
++					   end_valid),
++	},
++	{
++		.data_type	= QMI_UNSIGNED_1_BYTE,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u8),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x13,
++		.offset		= offsetof(struct qmi_wlanfw_qdss_download_req_msg_v01,
++					   end),
++	},
++	{
++		.data_type	= QMI_EOTI,
++		.array_type	= NO_ARRAY,
++		.tlv_type	= QMI_COMMON_TLV_TYPE,
++	},
++};
++
++static const struct qmi_elem_info qmi_wlanfw_qdss_download_resp_msg_v01_ei[] = {
++	{
++		.data_type	= QMI_STRUCT,
++		.elem_len	= 1,
++		.elem_size	= sizeof(struct qmi_response_type_v01),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x02,
++		.offset		= offsetof(struct qmi_wlanfw_qdss_download_resp_msg_v01,
++					   resp),
++		.ei_array	= qmi_response_type_v01_ei,
+ 	},
+ 	{
+ 		.data_type	= QMI_EOTI,
+@@ -3841,6 +3948,75 @@
+ 	return ret;
+ }
+ 
++/* WCN7860 firmware waits for the final QDSS config before FW_READY.
++ * This transfers the board file only. No trace session is started.
++ */
++static int ath12k_qmi_wcn7860_qdss(struct ath12k_base *ab)
++{
++	struct qmi_wlanfw_qdss_download_resp_msg_v01 resp = {};
++	struct qmi_wlanfw_qdss_download_req_msg_v01 *req;
++	const struct firmware *fw;
++	struct qmi_txn txn;
++	size_t offset = 0;
++	int ret;
++
++	fw = ath12k_core_firmware_request(ab, "qdss.cfg");
++	if (IS_ERR(fw))
++		return PTR_ERR(fw);
++
++	if (!fw->size || fw->size > SZ_64K) {
++		ret = -EINVAL;
++		goto release;
++	}
++
++	req = kzalloc(sizeof(*req), GFP_KERNEL);
++	if (!req) {
++		ret = -ENOMEM;
++		goto release;
++	}
++
++	req->total_size_valid = 1;
++	req->seg_id_valid = 1;
++	req->data_valid = 1;
++	req->end_valid = 1;
++	while (offset < fw->size) {
++		req->total_size = fw->size - offset;
++		req->data_len = min_t(size_t, sizeof(req->data), fw->size - offset);
++		req->end = offset + req->data_len == fw->size;
++		memcpy(req->data, fw->data + offset, req->data_len);
++
++		ret = qmi_txn_init(&ab->qmi.handle, &txn,
++				   qmi_wlanfw_qdss_download_resp_msg_v01_ei, &resp);
++		if (ret < 0)
++			break;
++
++		ret = qmi_send_request(&ab->qmi.handle, NULL, &txn,
++				       QMI_WLANFW_QDSS_DOWNLOAD_REQ_V01,
++				       QMI_WLANFW_QDSS_DOWNLOAD_REQ_MSG_V01_MAX_LEN,
++				       qmi_wlanfw_qdss_download_req_msg_v01_ei, req);
++		if (ret < 0) {
++			qmi_txn_cancel(&txn);
++			break;
++		}
++
++		ret = qmi_txn_wait(&txn, msecs_to_jiffies(ATH12K_QMI_WLANFW_TIMEOUT_MS));
++		if (ret < 0)
++			break;
++		if (resp.resp.result != QMI_RESULT_SUCCESS_V01) {
++			ret = -EREMOTEIO;
++			break;
++		}
++
++		offset += req->data_len;
++		req->seg_id++;
++	}
++
++	kfree(req);
++release:
++	release_firmware(fw);
++	return ret;
++}
++
+ /* clang stack usage explodes if this is inlined */
+ static noinline_for_stack
+ int ath12k_qmi_event_load_bdf(struct ath12k_qmi *qmi)
+@@ -3885,6 +4061,13 @@
+ 			ath12k_warn(ab, "qmi failed to send aux_uc info req: %d\n", ret);
+ 			return ret;
+ 		}
++	}
++
++	if (ab->hw_rev == ATH12K_HW_WCN7860_HW20 &&
++	    !(hw_params->qmi_cnss_feature_bitmap & BIT(CNSS_QDSS_CFG_MISS_V01))) {
++		ret = ath12k_qmi_wcn7860_qdss(ab);
++		if (ret < 0)
++			ath12k_warn(ab, "WCN7860 QDSS config failed: %d\n", ret);
+ 	}
+ 
+ 	return ret;

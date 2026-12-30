@@ -17,7 +17,7 @@ sys.path.insert(0, str(TOOLS))
 from common import boot_sections, make_cpio, read_cpio
 from verify import check_config, REQUIRED
 from stock import Fdt, boot_image, split_dtbs
-from calibrate import boot_index, selected_panel, prepare_sink, calibrate_memory, compare_subtree
+from calibrate import check_overlay_identity, boot_index, selected_panel, prepare_sink, calibrate_memory, compare_subtree
 from panel import command_packets, pps_summary, vendor_pps
 from spr import parse_xml as parse_spr, register_plan as spr_plan, encode_profile
 from dsc import decode_pps, pack_pps
@@ -263,6 +263,24 @@ class PhoneFormats(unittest.TestCase):
         bad_overlay.nodes = {'/': {}, '/fragment@0': {'target-path': b'/soc\0'}}
         with self.assertRaisesRegex(ValueError, 'Absolute overlay target'):
             prepare_sink(parsed, [], [{'tree': bad_overlay}], parsed)
+
+    def test_overlay_identity_tracks_reordering_and_rejects_t0(self):
+        def entry(index, project, *ids):
+            tree = Fdt.__new__(Fdt)
+            tree.nodes = {'/': {'oplus,project-id': struct.pack('>I', project),
+                                'oplus,hw-id': struct.pack(f'>{len(ids)}I', *ids)}}
+            return {'index': index, 'tree': tree}
+
+        cmdline = 'oplusboot.prjname=23821 msm_drm.dsi_display0=qcom,panel_a:PcbVersion-0x28:'
+        for index in (4, 5):
+            entries = [entry(0, 23821, 8, 9, 10), entry(3, 23895, 40), entry(index, 23821, 24, 40)]
+            check_overlay_identity(entries, cmdline, index)
+            with self.assertRaisesRegex(ValueError, 'disagrees'):
+                check_overlay_identity(entries, cmdline, 0)
+            with self.assertRaisesRegex(ValueError, 'got 2'):
+                check_overlay_identity(entries + [entry(6, 23821, 40)], cmdline, index)
+            with self.assertRaisesRegex(ValueError, 'got 0'):
+                check_overlay_identity(entries, cmdline.replace('0x28', '0x29'), index)
 
     def test_calibration_uses_actual_indices_and_strips_panel_serial(self):
         self.assertEqual(boot_index('androidboot.dtb_idx = "2"\n', 'dtb_idx'), 2)

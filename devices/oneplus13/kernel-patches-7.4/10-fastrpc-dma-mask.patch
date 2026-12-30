@@ -1,0 +1,33 @@
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -332,7 +332,6 @@
+ 	bool poll_mode_supported;
+ 	/* Per-channel sequence counter; incremented on every context allocation */
+ 	atomic_t ctx_seq;
+-	u64 dma_mask;
+ 	const struct fastrpc_soc_data *soc_data;
+ };
+ 
+@@ -2713,6 +2712,13 @@
+ 		return -EINVAL;
+ 	}
+ 
++	/* RPMsg does not provide a DMA mask. The reserved pool is checked
++	 * against the coherent mask as soon as it is attached.
++	 */
++	err = dma_coerce_mask_and_coherent(rdev, DMA_BIT_MASK(32));
++	if (err)
++		return dev_err_probe(rdev, err, "cannot set 32-bit DMA mask\n");
++
+ 	if (devm_of_reserved_mem_device_init(rdev))
+ 		dev_dbg(rdev, "no reserved DMA memory for FASTRPC\n");
+ 
+@@ -2748,8 +2754,6 @@
+ 	kref_init(&data->refcount);
+ 	atomic_set(&data->ctx_seq, 0);
+ 
+-	rdev->dma_mask = &data->dma_mask;
+-	dma_set_mask_and_coherent(rdev, DMA_BIT_MASK(32));
+ 	INIT_LIST_HEAD(&data->users);
+ 	spin_lock_init(&data->lock);
+ 	idr_init(&data->ctx_idr);

@@ -1,0 +1,14 @@
+--- a/libavcodec/v4l2_buffers.c
++++ b/libavcodec/v4l2_buffers.c
+@@ -73,6 +73,11 @@ static inline void v4l2_set_pts(V4L2Buffer *out, int64_t pts)
+     v4l2_pts = av_rescale_q(pts, v4l2_get_timebase(out), v4l2_timebase);
+     out->buf.timestamp.tv_usec = v4l2_pts % USEC_PER_SEC;
+     out->buf.timestamp.tv_sec = v4l2_pts / USEC_PER_SEC;
++    /* Seek preroll can have negative PTS. timeval requires nonnegative usec. */
++    if (v4l2_pts % USEC_PER_SEC < 0) {
++        out->buf.timestamp.tv_sec--;
++        out->buf.timestamp.tv_usec += USEC_PER_SEC;
++    }
+ }
+ 
+ static inline int64_t v4l2_get_pts(V4L2Buffer *avbuf)

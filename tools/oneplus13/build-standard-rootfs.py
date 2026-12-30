@@ -27,6 +27,20 @@ LEGACY_FILES = (
     "usr/libexec/oneplus13-stereo-session.py",
     "usr/libexec/oneplus13-ram-desktop-volume-check.py",
     "usr/lib/oneplus13-audio/desktop-bindings.json",
+    # Obsolete GNOME-bound display-power / power-key compatibility wrappers
+    # (replaced by native AA569 DRM DPMS + standard logind/compositor power key).
+    "usr/lib/systemd/user/org.gnome.SettingsDaemon.Power.service.d/80-oneplus13-backlight.conf",
+    "usr/lib/aarch64-linux-gnu/oneplus13/gsd-backlight-compat.so",
+    "usr/lib/udev/rules.d/82-oneplus13-power-key.rules",
+    "usr/libexec/oneplus13-display-power.py",
+    "usr/libexec/oneplus13-power-key.py",
+    "etc/systemd/logind.conf.d/50-oneplus13-bringup.conf",
+    "etc/systemd/logind.conf.d/80-oneplus13-power-key.conf",
+    # Unmask standard Linux sleep/suspend targets now that deep suspend works.
+    "etc/systemd/system/sleep.target",
+    "etc/systemd/system/suspend.target",
+    "etc/systemd/system/hibernate.target",
+    "etc/systemd/system/hybrid-sleep.target",
     # Legacy libexec bringup scripts.
     "usr/libexec/oneplus13-runtime-guard",
     "usr/libexec/oneplus13-runtime-usb",
@@ -53,11 +67,16 @@ LEGACY_SYSTEM_UNITS = (
     "oneplus13-ram-serial.service",
     "oneplus13-first-user-audio.service",
     "oneplus13-charger.service",
+    "oneplus13-display-power.service",
+    "oneplus13-display-power.socket",
+    "oneplus13-power-key@.service",
+    "oneplus13-nfc.service",
 )
 
 WANTS_DIRS = (
     "etc/systemd/system/sysinit.target.wants",
     "etc/systemd/system/multi-user.target.wants",
+    "etc/systemd/system/sockets.target.wants",
     "etc/systemd/system/user@1000.service.wants",
 )
 
@@ -94,10 +113,47 @@ def sanitize_rootfs_tree(root: Path) -> dict:
         ucm_dst.chmod(0o644)
         enabled_audio = True
 
+    # Identify hardware chassis as handset so systemd-hostnamed / GNOME do not
+    # misclassify Qualcomm Gunyah hypervisor as a VM.
+    machine_info = root / "etc/machine-info"
+    machine_info.parent.mkdir(parents=True, exist_ok=True)
+    if machine_info.is_file():
+        mi_text = machine_info.read_text()
+        if "CHASSIS=" not in mi_text:
+            machine_info.write_text(mi_text.rstrip("\n") + "\nCHASSIS=handset\n")
+    else:
+        machine_info.write_text("CHASSIS=handset\n")
+    machine_info.chmod(0o644)
+
+    # Configure standard cross-distro logind power-key / suspend-key policy.
+    logind_conf = root / "etc/systemd/logind.conf.d/80-oneplus13-standard-power.conf"
+    logind_conf.parent.mkdir(parents=True, exist_ok=True)
+    logind_conf.write_text(
+        "[Login]\n"
+        "HandlePowerKey=ignore\n"
+        "HandlePowerKeyLongPress=poweroff\n"
+        "HandleSuspendKey=suspend\n"
+        "InhibitDelayMaxSec=5\n"
+    )
+    logind_conf.chmod(0o644)
+
+    # Enable native power menu on long-press KEY_POWER ('interactive') and
+    # battery idle suspend in GNOME schema override (short press emits KEY_SLEEP).
+    schema_override = root / "usr/share/glib-2.0/schemas/90-oneplus13-mobile.gschema.override"
+    if schema_override.is_file():
+        text = schema_override.read_text()
+        text = text.replace("power-button-action='nothing'", "power-button-action='interactive'")
+        text = text.replace("sleep-inactive-battery-type='nothing'", "sleep-inactive-battery-type='suspend'")
+        schema_override.write_text(text)
+        schemas_dir = schema_override.parent
+        if shutil.which("glib-compile-schemas"):
+            subprocess.run(["glib-compile-schemas", str(schemas_dir)], check=False)
+
     return {
         "removed_count": len(removed),
         "removed": removed,
         "native_wireplumber_ucm_enabled": enabled_audio,
+        "native_dpms_and_suspend_enabled": True,
     }
 
 

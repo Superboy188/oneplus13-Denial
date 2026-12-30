@@ -1,0 +1,44 @@
+Subject: [PATCH] drm/msm/dsi: preserve upstream RGB and release AA569 OPP votes
+
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -572,6 +572,10 @@
+ 
+ void dsi_link_clk_disable_6g(struct msm_dsi_host *msm_host)
+ {
++	/* Match the tested AA569 command path when releasing the byte clock. */
++	if (msm_host->aa569_batch)
++		dev_pm_opp_set_rate(&msm_host->pdev->dev, 0);
++
+ 	clk_disable_unprepare(msm_host->esc_clk);
+ 	clk_disable_unprepare(msm_host->pixel_clk);
+ 	clk_disable_unprepare(msm_host->byte_intf_clk);
+@@ -2175,25 +2179,15 @@
+ 	drm_dsc_set_const_params(dsc);
+ 	drm_dsc_set_rc_buf_thresh(dsc);
+ 
+-	/*
+-	 * The RC range table and the first-line budget are part of the PPS the
+-	 * panel decodes with, so follow the DSC generation the panel declares:
+-	 * a DSC 1.2 panel that takes its PPS from a vendor blob (no DCS PPS)
+-	 * only decodes an encoder that uses the 1.2 ranges and the 1.2
+-	 * slice-height dependent first_line_bpg_offset.
+-	 */
+-	if (dsc->dsc_version_major == 1 && dsc->dsc_version_minor >= 2)
+-		rc_type = dsc->native_422 ? DRM_DSC_1_2_422 : DRM_DSC_1_2_444;
+-	else
+-		rc_type = DRM_DSC_1_1_PRE_SCR;
+-
++	/* Preserve upstream RGB profiles. Only AA569 needs native 4:2:2. */
++	rc_type = dsc->native_422 ? DRM_DSC_1_2_422 : DRM_DSC_1_1_PRE_SCR;
+ 	ret = drm_dsc_setup_rc_params(dsc, rc_type);
+ 	if (ret) {
+ 		DRM_DEV_ERROR(&msm_host->pdev->dev, "could not find DSC RC parameters\n");
+ 		return ret;
+ 	}
+ 
+-	if (rc_type == DRM_DSC_1_2_444 || rc_type == DRM_DSC_1_2_422)
++	if (rc_type == DRM_DSC_1_2_422)
+ 		dsc->first_line_bpg_offset = dsi_dsc_1_2_first_line_bpg_offset(dsc);
+ 
+ 	dsc->initial_scale_value = drm_dsc_initial_scale_value(dsc);

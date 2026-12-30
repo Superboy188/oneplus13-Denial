@@ -283,6 +283,22 @@ def dtbo_entries(blob):
     return result
 
 
+def select_oplus_overlay(entries, project, hardware, *, boot_index=None):
+    """Match the handset across firmware revisions whose DTBO order differs."""
+    matches = []
+    for entry in entries:
+        root = entry['tree'].nodes['/']
+        if (project in cells(root.get('oplus,project-id', b'')) and
+                hardware in cells(root.get('oplus,hw-id', b''))):
+            matches.append(entry)
+    if len(matches) != 1:
+        raise ValueError(f'Expected one DTBO match for {project}/{hardware:#x}, got {len(matches)}')
+    selected = matches[0]
+    if boot_index is not None and selected['index'] != boot_index:
+        raise ValueError(f"DTBO match {selected['index']} disagrees with boot index {boot_index}")
+    return selected
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--stock', required=True, type=Path)

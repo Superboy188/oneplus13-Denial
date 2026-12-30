@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Check actual guarded AA569 PHY selection and vendor V7.2 timing writes offline."""
 import argparse
+from kernel_reference import kernel_identity
 import hashlib
 import importlib.util
 import json
@@ -16,13 +17,13 @@ def main():
     p.add_argument('--kernel-source',required=True,type=Path)
     p.add_argument('--output',required=True,type=Path)
     p.add_argument('--sanitize',action='store_true')
+    p.add_argument('--upstream-7-4', action='store_true')
     a=p.parse_args()
     repo=Path(__file__).resolve().parents[2]
     spec=importlib.util.spec_from_file_location('display_check',Path(__file__).with_name('check-display.py'))
     m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m);extract=m.extract_function
-    pin=json.loads((repo/'devices/oneplus13/source.json').read_text())['kernel']['commit']
-    assert subprocess.check_output(['git','-C',str(a.kernel_source),'rev-parse','HEAD'],text=True).strip()==pin
-    def original(path):return subprocess.check_output(['git','-C',str(a.kernel_source),'show',pin+':'+path]).decode()
+    from kernel_reference import reference
+    pin, original = reference(a.kernel_source, a.upstream_7_4)
     phy=(a.kernel_source/'drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c').read_text()
     enable=extract(phy,'static int dsi_7nm_phy_enable(')
     assert enable.index('dsi_aa569_fixed_timing(phy, clk_req)')<enable.index('dsi_phy_hw_v4_0_is_pll_on(phy)')
@@ -52,7 +53,7 @@ def main():
         output=subprocess.check_output([str(exe)],text=True).strip()
     assert output=='OK fixed AA569 timing, register writes, rejection and legacy controls'
     result={'scope':'HOST_C_FIXED_AA569_PHY_ONLY','hardware_tested':False,'sanitizers':a.sanitize,
-        'kernel_commit':pin,'production_timing_bytes':[0,44,12,12,29,26,12,12,11,2,4,0,36,17],
+        **kernel_identity(pin),'production_timing_bytes':[0,44,12,12,29,26,12,12,11,2,4,0,36,17],
         'real_mmio_writers_match_public_profile':True,'rejected_profiles_before_mmio':7,
         'legacy_profiles_unchanged':33,'shared_host_timing_updated':True,
         'all_rejection_outputs_unchanged':True,'selector_called_before_any_phy_mmio':True,

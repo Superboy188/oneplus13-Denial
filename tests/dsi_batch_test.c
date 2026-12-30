@@ -22,7 +22,8 @@ struct mipi_dsi_device;
 /* MIPI_TYPES */
 struct mipi_dsi_host {const struct mipi_dsi_host_ops *ops;};
 struct device {int of_node;};
-struct mipi_dsi_device {struct mipi_dsi_host *host;bool attached;unsigned int channel,lanes,format,dsc_slice_per_pkt;unsigned long mode_flags,hs_rate;void *dsc;struct device dev;};
+struct drm_dsc_config { unsigned int slice_count; };
+struct mipi_dsi_device {struct mipi_dsi_host *host;bool attached;unsigned int channel,lanes,format,dsc_slice_per_pkt;unsigned long mode_flags,hs_rate;struct drm_dsc_config *dsc;struct device dev;};
 struct platform_device {struct device dev;};
 struct clk {bool on;};
 struct mutex {bool held,dev;};
@@ -44,7 +45,8 @@ struct msm_dsi_host {
  struct mipi_dsi_host base;struct mutex cmd_mutex,dev_mutex;void *supplies;
  const struct msm_dsi_cfg_handler *cfg_hnd;struct platform_device *pdev;
  int id,tx_size,dma_comp;bool aa569_batch,power_on,cphy_mode;
- unsigned int channel,lanes,format,dsc_slice_per_pkt,num_data_lanes;void *dsc;unsigned long hs_rate;
+ unsigned int channel,lanes,format,dsc_slice_per_pkt,num_data_lanes;struct drm_dsc_config *dsc;unsigned long hs_rate;
+ bool byte_intf_clk_div_2;
  unsigned long mode_flags,byte_clk_rate,pixel_clk_rate,byte_intf_clk_rate;
  struct clk *byte_src_clk,*pixel_src_clk,*dsi_pll_byte_clk,*dsi_pll_pixel_clk;
  struct clk *esc_clk,*byte_clk,*pixel_clk,*byte_intf_clk;
@@ -93,6 +95,9 @@ static void pm_runtime_put(struct device *d) {(void)d;ASSERT(pm==1);pm--;pm_puts
 static int clock_op(void) {ASSERT(pm==1);return ++steps==fail_step?-EIO:0;}
 static int clk_set_parent(struct clk *a,struct clk *b) {(void)a;(void)b;return clock_op();}
 static int dev_pm_opp_set_rate(struct device *d,unsigned long r) {(void)d;if(!r){opp_vote=0;return 0;}int ret=clock_op();if(!ret)opp_vote=1;return ret;}
+#ifdef MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT
+static long clk_round_rate(struct clk *a,unsigned long r) {(void)a;return r;}
+#endif
 static int clk_set_rate(struct clk *a,unsigned long r) {(void)a;(void)r;return clock_op();}
 static int clk_prepare_enable(struct clk *c) {int r=clock_op();if(r)return r;ASSERT(!c->on);c->on=true;return 0;}
 static void clk_disable_unprepare(struct clk *c) {ASSERT(c->on);c->on=false;}
@@ -228,6 +233,13 @@ int main(void) {
  fresh();peripheral.attached=false;peripheral.dev.of_node=1;attach_error=-EIO;
  CHECK(dsi_host_attach(&h.base,&peripheral)==-EIO&&!h.aa569_batch&&kicks==1);balanced();
  fresh();peripheral.dev.of_node=0;CHECK(!dsi_host_attach(&h.base,&peripheral)&&!h.aa569_batch&&!kicks);balanced();
+#ifdef MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT
+ struct drm_dsc_config panel_dsc={.slice_count=2};
+ fresh();peripheral.dsc=&panel_dsc;peripheral.mode_flags=MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT;
+ CHECK(!dsi_host_attach(&h.base,&peripheral)&&h.dsc_slice_per_pkt==2);balanced();
+ fresh();peripheral.dsc=&panel_dsc;peripheral.mode_flags=0;
+ CHECK(!dsi_host_attach(&h.base,&peripheral)&&h.dsc_slice_per_pkt==1);balanced();
+#endif
  /* Execute real host power-on failure paths; no leaked PM/OPP/rails. */
  struct msm_dsi_phy_shared_timings shared={true};
  fresh();h.power_on=false;fail_regulator=1;

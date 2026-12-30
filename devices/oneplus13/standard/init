@@ -17,10 +17,18 @@ mount -t configfs configfs /sys/kernel/config
 echo 'ONEPLUS13_STANDARD_INIT_STARTED'
 
 ram_mode=0
+ram_port=8000
+power_key_long=poweroff
 root_spec='PARTLABEL=linux_rootfs'
 for arg in $(cat /proc/cmdline); do
     case "$arg" in
         oneplus13.ram=1) ram_mode=1 ;;
+        oneplus13.ram_port=8013) ram_port=8013 ;;
+        oneplus13.ram_port=8014) ram_port=8014 ;;
+        oneplus13.ram_port=8015) ram_port=8015 ;;
+        oneplus13.ram_port=8016) ram_port=8016 ;;
+        oneplus13.ram_port=8017) ram_port=8017 ;;
+        oneplus13.native_power_key=1) power_key_long=ignore ;;
         oneplus13.root=*|root=*) root_spec=${arg#*=} ;;
     esac
 done
@@ -67,8 +75,7 @@ rescue_shell() {
     echo "ONEPLUS13_STANDARD_RESCUE: $1"
     dmesg > /run/evidence/dmesg.txt 2>/dev/null || true
     setup_usb || true
-    telnetd -l /bin/sh -p 23 2>/dev/null || true
-    httpd -p 8080 -h /run/evidence 2>/dev/null || true
+    httpd -p 172.16.13.1:8080 -h /run/evidence 2>/dev/null || true
     while :; do sleep 60; done
 }
 
@@ -79,6 +86,22 @@ protect_storage_ro() {
         case "$name" in loop*|ram*|zram*) continue ;; esac
         [ -e "/dev/$name" ] || continue
         blockdev --setro "/dev/$name" 2>/dev/null || true
+    done
+}
+
+# Recheck after the USB transfer so late UFS devices are covered as well.
+# Only change the kernel's read-only flag, never mount a physical partition.
+verify_ram_storage() {
+    for disk in /sys/class/block/*; do
+        name=${disk##*/}
+        case "$name" in loop*|ram*|zram*) continue ;; esac
+        [ -e "$disk" ] || continue
+        read -r ro < "$disk/ro" || return 1
+        if [ "$ro" != 1 ]; then
+            blockdev --setro "/dev/$name" || return 1
+            read -r ro < "$disk/ro" || return 1
+            [ "$ro" = 1 ] || return 1
+        fi
     done
 }
 
@@ -108,17 +131,13 @@ find_part() {
     return 1
 }
 
-start_adsp() {
-    for rp in /sys/class/remoteproc/remoteproc*; do
-        [ -e "$rp/name" ] || continue
-        case "$(cat "$rp/name" 2>/dev/null || true)" in
-            *adsp*)
-                if [ "$(cat "$rp/state" 2>/dev/null || true)" = offline ]; then
-                    echo start > "$rp/state" 2>/dev/null || true
-                fi
-                ;;
-        esac
-    done
+install_runtime_firmware() {
+    if [ -f /op13-aa569-spr-v1.bin ]; then
+        fw_dir=/newroot/usr/lib/firmware/qcom/sm8750/oneplus/dodge
+        mkdir -p "$fw_dir"
+        cp /op13-aa569-spr-v1.bin "$fw_dir/aa569-spr-v1.bin"
+        chmod 0644 "$fw_dir/aa569-spr-v1.bin"
+    fi
 }
 
 install_kernel_modules() {
@@ -145,102 +164,57 @@ install_kernel_modules() {
 }
 
 enable_standard_udev() {
-    # Disable legacy modprobe blacklists so standard udev autoloads all drivers.
-    for bl in \
-        /newroot/etc/modprobe.d/90-oneplus13-display-manual.conf \
-        /newroot/etc/modprobe.d/91-oneplus13-unreviewed-peripherals.conf \
-        /newroot/etc/modprobe.d/92-oneplus13-manual-bringup.conf; do
-        [ -e "$bl" ] || continue
-        if [ "$ram_mode" = 1 ]; then
-            rm -f "$bl"
-        else
-            mount --bind /dev/null "$bl" 2>/dev/null || true
-        fi
-    done
-
-    # Disable legacy WirePlumber blanket ALSA block and enable standard UCM rule.
-    wp_block=/newroot/etc/wireplumber/wireplumber.conf.d/90-oneplus13-manual-audio.conf
-    if [ -e "$wp_block" ] || [ -L "$wp_block" ]; then
-        if [ "$ram_mode" = 1 ]; then
-            rm -f "$wp_block"
-        else
-            mount --bind /dev/null "$wp_block" 2>/dev/null || true
-        fi
+    if [ -f /70-oneplus13-peripherals.rules ]; then
+        mkdir -p /newroot/run/udev/rules.d
+        cp /70-oneplus13-peripherals.rules /newroot/run/udev/rules.d/
     fi
-    wp_ucm_src=/newroot/usr/lib/oneplus13-audio/95-oneplus13-desktop-audio.conf
-    wp_ucm_dst=/newroot/etc/wireplumber/wireplumber.conf.d/95-oneplus13-desktop-audio.conf
-    if [ -f "$wp_ucm_src" ] && [ ! -e "$wp_ucm_dst" ]; then
-        mkdir -p /newroot/etc/wireplumber/wireplumber.conf.d 2>/dev/null || true
-        cp "$wp_ucm_src" "$wp_ucm_dst" 2>/dev/null || true
-        chmod 0644 "$wp_ucm_dst" 2>/dev/null || true
+    if [ -f /legacy-rootfs.sh ]; then
+        . /legacy-rootfs.sh
     fi
+}
 
-    # Neutralize legacy hash-locked systemd units via runtime overrides so
-    # both existing OnePlus 13 Ubuntu rootfs and clean distro rootfs boot cleanly.
-    units=/newroot/run/systemd/system
-    mkdir -p "$units"
-    for svc in \
-        oneplus13-firstboot-hardware.service \
-        oneplus13-persistent-hardware.service \
-        oneplus13-persistent-peripherals.service \
-        oneplus13-ram-guard.service \
-        oneplus13-ram-deadline.service \
-        oneplus13-first-user-audio.service \
-        oneplus13-ram-evidence.service \
-        oneplus13-ram-usb.service \
-        oneplus13-ram-dhcp.service \
-        oneplus13-ram-http.service \
-        oneplus13-ram-shell.service \
-        oneplus13-ram-serial.service \
-        oneplus13-charger.service; do
-        cat > "$units/$svc" <<'EOF'
-[Unit]
-Description=Disabled legacy bringup wrapper (standard udev active)
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/bin/true
-EOF
+# Download straight into tmpfs. Only retry while the USB host is coming up.
+fetch_ram_rootfs() {
+    local url="$1" dest="$2" headers="$2.headers" attempt=0
+    while [ "$attempt" -lt 60 ]; do
+        # BusyBox ash counts 512-byte blocks. Limit only the downloader to 3 GiB.
+        if (ulimit -f 6291456 && wget -q -S -T 5 -O - "$url") > "$dest" 2> "$headers"; then
+            # wget also accepts responses delimited by EOF. Require an explicit
+            # size, a single successful response and a complete local file.
+            if awk -v bytes="$(stat -c %s "$dest")" '
+                $1 ~ /^HTTP\// { responses++; status = $2 }
+                tolower($1) == "content-length:" {
+                    lengths++
+                    if (NF == 2 && $2 ~ /^[0-9]+$/) size = $2
+                }
+                tolower($1) == "transfer-encoding:" { encoded = 1 }
+                END { exit !(responses == 1 && status == "200" && !encoded &&
+                             lengths == 1 && size >= 1048576 && size <= 3221225472 &&
+                             size == bytes) }
+            ' "$headers"; then
+                rm -f "$headers"
+                return 0
+            fi
+            break
+        fi
+        [ ! -s "$dest" ] && ! grep -q '^[[:space:]]*HTTP/' "$headers" || break
+        attempt=$((attempt + 1))
+        [ "$attempt" -ge 60 ] || sleep 2
     done
+    rm -f "$dest" "$headers"
+    return 1
 }
 
 if [ "$ram_mode" = 1 ]; then
     protect_storage_ro
     setup_usb
     [ "$usb_ready" = 1 ] || rescue_shell "USB gadget failed"
-    telnetd -l /bin/sh -p 23 2>/dev/null || true
 
-    # Wait up to 120s for serve-rootfs.py on 172.16.13.2:8000, then pull all parts.
     image=/run/rootfs.squashfs
-    : > "$image"
-    got_first=0
-    for _ in $(seq 1 60); do
-        if wget -q -T 5 -O /run/rootfs.part "http://172.16.13.2:8000/oneplus13-rootfs.parts/part0000"; then
-            if [ -s /run/rootfs.part ]; then
-                cat /run/rootfs.part >> "$image"
-                rm -f /run/rootfs.part
-                got_first=1
-                break
-            fi
-        fi
-        rm -f /run/rootfs.part
-        sleep 2
-    done
-    [ "$got_first" = 1 ] || rescue_shell "Timed out waiting for http://172.16.13.2:8000/oneplus13-rootfs.parts/part0000"
+    fetch_ram_rootfs "http://172.16.13.2:$ram_port/rootfs.squashfs" "$image" ||
+        rescue_shell "RAM rootfs transfer failed or incomplete. Check serve-rootfs.py and Content-Length"
 
-    index=1
-    while :; do
-        part=$(printf 'part%04d' "$index")
-        if ! wget -q -T 30 -O /run/rootfs.part "http://172.16.13.2:8000/oneplus13-rootfs.parts/$part"; then
-            rm -f /run/rootfs.part
-            break
-        fi
-        [ -s /run/rootfs.part ] || { rm -f /run/rootfs.part; break; }
-        cat /run/rootfs.part >> "$image"
-        rm -f /run/rootfs.part
-        index=$((index + 1))
-    done
-
+    verify_ram_storage || rescue_shell "Cannot confirm read-only storage"
     mkdir -p /run/rootfs.ro /run/rootfs.rw /run/rootfs.wk
     mount -t squashfs -o ro,loop "$image" /run/rootfs.ro || rescue_shell "Failed to mount squashfs"
     mount -t overlay overlay -o lowerdir=/run/rootfs.ro,upperdir=/run/rootfs.rw,workdir=/run/rootfs.wk /newroot || rescue_shell "Failed to mount overlayfs"
@@ -265,8 +239,8 @@ if [ "$ram_mode" = 1 ]; then
 fi
 
 install_kernel_modules
+install_runtime_firmware
 enable_standard_udev
-start_adsp
 
 init_bin=
 for candidate in /sbin/init /usr/lib/systemd/systemd /lib/systemd/systemd; do

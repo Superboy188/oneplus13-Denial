@@ -51,6 +51,10 @@ int main(void)
     reset(); struct queue q={.type=OUTPUT};
     assert(allocate_queue(-1,&q,4,7077888)==0 && q.count==4);
     assert(map_calls==4 && stop(-1,&q) && unmap_calls==4);
+    reset(); plane_bytes=14155776; q=(struct queue){.type=OUTPUT,.codec=V4L2_PIX_FMT_VP9};
+    assert(allocate_queue(-1,&q,4,plane_bytes)==0 && stop(-1,&q));
+    reset(); plane_bytes=14155776; granted=5; q=(struct queue){.type=OUTPUT,.codec=V4L2_PIX_FMT_VP9};
+    assert(allocate_queue(-1,&q,5,plane_bytes)==-1 && map_calls==0);
     reset(); reject(0,0);
     reset(); reject(MAX_INPUT_BYTES+1,0);
     reset(); granted=0; reject(7077888,0);

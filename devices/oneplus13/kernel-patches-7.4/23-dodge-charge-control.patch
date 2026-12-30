@@ -1,0 +1,13 @@
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -2400,6 +2400,10 @@
+ 			      (of_machine_is_compatible("oneplus,dodge") || op13_otg_machine());
+ 	init_completion(&battmgr->op13_gauge_ack);
+ 
++	/* Dodge uses the threshold property IDs for other firmware operations. */
++	if (battmgr->op13_gauge)
++		battmgr->quirks |= QCOM_BATTMGR_QUIRK_NO_CHARGE_CONTROL;
++
+ 	ret = qcom_battmgr_charge_control_thresholds_init(battmgr);
+ 	if (ret < 0)
+ 		return dev_err_probe(dev, ret,

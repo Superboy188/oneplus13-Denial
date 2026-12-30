@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Compile actual pinned/patched DSI clock functions; never access a device."""
 import argparse
+from kernel_reference import kernel_identity
 import hashlib
 import importlib.util
 import json
@@ -17,19 +18,15 @@ def main():
     p.add_argument('--output', required=True, type=Path)
     p.add_argument('--keep-source', type=Path)
     p.add_argument('--sanitize', action='store_true')
+    p.add_argument('--upstream-7-4', action='store_true')
     a = p.parse_args()
     repo = Path(__file__).resolve().parents[2]
-    pin = json.loads((repo / 'devices/oneplus13/source.json').read_text())['kernel']['commit']
-    actual = subprocess.check_output(['git', '-C', str(a.kernel_source), 'rev-parse', 'HEAD'], text=True).strip()
-    if actual != pin:
-        raise ValueError('Clock baseline does not match pinned kernel')
+    from kernel_reference import reference
+    pin, kernel_file = reference(a.kernel_source, a.upstream_7_4)
     spec = importlib.util.spec_from_file_location('display_check', Path(__file__).with_name('check-display.py'))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     extract = module.extract_function
-    def kernel_file(name):
-        return subprocess.check_output(['git', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false',
-            '-C', str(a.kernel_source), 'show', pin+':'+name]).decode()
     name = 'drivers/gpu/drm/msm/dsi/dsi_host.c'
     original = kernel_file(name)
     patched = (a.dsi_source or a.kernel_source / name).read_text()
@@ -177,7 +174,7 @@ int main(void) {
     if minimum_us > 6800:
         raise ValueError('Public packet lower bound exceeds stock transfer budget')
     report = {'scope': 'HOST_C_DSI_COMMAND_CLOCK_ONLY', 'hardware_tested': False,
-              'kernel_commit': pin, 'dsi_source_sha256': hashlib.sha256(patched.encode()).hexdigest(),
+              **kernel_identity(pin), 'dsi_source_sha256': hashlib.sha256(patched.encode()).hexdigest(),
               'drm_header_sha256': original_header_sha, 'sanitizers': a.sanitize,
               'lane_bit_rate': 1363200000, 'byte_clk_rate': 170400000,
               'pixel_clk_rate': 181760000, 'phy_request_matches_byte_clock': True,

@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#include "sm8750-oneplus-dodge-native.dts"
+#include "sm8750-oneplus-dodge-touch.dtsi"
+#include "sm8750-oneplus-dodge-gpu.dtsi"
+#include "sm8750-oneplus-dodge-wlan.dtsi"
+#include "sm8750-oneplus-dodge-power.dtsi"
+#include "sm8750-oneplus-dodge-combined.dtsi"

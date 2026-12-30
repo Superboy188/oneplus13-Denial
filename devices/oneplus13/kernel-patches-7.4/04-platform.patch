@@ -1,0 +1,316 @@
+--- a/drivers/clk/qcom/gdsc.c
++++ b/drivers/clk/qcom/gdsc.c
+@@ -511,6 +511,7 @@
+ 	else
+ 		gdsc_clear_mem_on(sc);
+ 
++	sc->pd.flags |= GENPD_FLAG_NO_STAY_ON;
+ 	if (sc->flags & ALWAYS_ON)
+ 		sc->pd.flags |= GENPD_FLAG_ALWAYS_ON;
+ 	if (!sc->pd.power_off)
+--- a/drivers/input/misc/pm8941-pwrkey.c
++++ b/drivers/input/misc/pm8941-pwrkey.c
+@@ -8,15 +8,18 @@
+ #include <linux/errno.h>
+ #include <linux/input.h>
+ #include <linux/interrupt.h>
++#include <linux/jiffies.h>
+ #include <linux/kernel.h>
+ #include <linux/ktime.h>
+ #include <linux/log2.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/platform_device.h>
+ #include <linux/reboot.h>
+ #include <linux/regmap.h>
++#include <linux/workqueue.h>
+ 
+ #define PON_REV2			0x01
+ 
+@@ -78,9 +81,19 @@
+ 	struct notifier_block reboot_notifier;
+ 
+ 	u32 code;
++	u32 short_code;
++	u32 long_press_ms;
+ 	u32 sw_debounce_time_us;
+ 	ktime_t sw_debounce_end_time;
++	ktime_t resume_grace_until;
++	struct mutex lock;
++	struct delayed_work long_press_work;
+ 	bool last_status;
++	bool pressed;
++	bool long_reported;
++	bool wake_suppressed;
++	bool wake_consumed;
++	bool in_suspend;
+ 	const struct pm8941_data *data;
+ };
+ 
+@@ -146,6 +159,85 @@
+ 	return NOTIFY_DONE;
+ }
+ 
++static void pm8941_pwrkey_long_press_work(struct work_struct *work)
++{
++	struct pm8941_pwrkey *pwrkey = container_of(work, struct pm8941_pwrkey,
++						    long_press_work.work);
++
++	mutex_lock(&pwrkey->lock);
++	if (pwrkey->pressed && !pwrkey->long_reported &&
++	    !pwrkey->wake_suppressed && !pwrkey->in_suspend) {
++		pwrkey->long_reported = true;
++		input_report_key(pwrkey->input, pwrkey->code, 1);
++		input_sync(pwrkey->input);
++	}
++	mutex_unlock(&pwrkey->lock);
++}
++
++static void pm8941_pwrkey_report_short_long(struct pm8941_pwrkey *pwrkey,
++					    bool sts)
++{
++	ktime_t now = ktime_get_boottime();
++	bool in_resume_grace;
++
++	mutex_lock(&pwrkey->lock);
++	in_resume_grace = pwrkey->in_suspend ||
++			  (!pwrkey->wake_consumed &&
++			   ktime_before(now, pwrkey->resume_grace_until));
++
++	if (sts) {
++		if (pwrkey->pressed) {
++			mutex_unlock(&pwrkey->lock);
++			return;
++		}
++		pwrkey->pressed = true;
++		pwrkey->last_status = true;
++		pwrkey->long_reported = false;
++
++		if (in_resume_grace) {
++			pwrkey->wake_consumed = true;
++			pwrkey->wake_suppressed = true;
++			input_report_key(pwrkey->input, KEY_WAKEUP, 1);
++			input_sync(pwrkey->input);
++			input_report_key(pwrkey->input, KEY_WAKEUP, 0);
++			input_sync(pwrkey->input);
++		} else {
++			pwrkey->wake_suppressed = false;
++			schedule_delayed_work(&pwrkey->long_press_work,
++					      msecs_to_jiffies(pwrkey->long_press_ms));
++		}
++	} else {
++		bool was_pressed = pwrkey->pressed;
++		bool long_reported = pwrkey->long_reported;
++		bool wake_suppressed = pwrkey->wake_suppressed;
++
++		cancel_delayed_work(&pwrkey->long_press_work);
++		pwrkey->pressed = false;
++		pwrkey->last_status = false;
++		pwrkey->long_reported = false;
++		pwrkey->wake_suppressed = false;
++
++		if (long_reported) {
++			input_report_key(pwrkey->input, pwrkey->code, 0);
++			input_sync(pwrkey->input);
++		} else if (wake_suppressed) {
++			/* Wake press already emitted KEY_WAKEUP; ignore release. */
++		} else if (!was_pressed && in_resume_grace) {
++			pwrkey->wake_consumed = true;
++			input_report_key(pwrkey->input, KEY_WAKEUP, 1);
++			input_sync(pwrkey->input);
++			input_report_key(pwrkey->input, KEY_WAKEUP, 0);
++			input_sync(pwrkey->input);
++		} else {
++			input_report_key(pwrkey->input, pwrkey->short_code, 1);
++			input_sync(pwrkey->input);
++			input_report_key(pwrkey->input, pwrkey->short_code, 0);
++			input_sync(pwrkey->input);
++		}
++	}
++	mutex_unlock(&pwrkey->lock);
++}
++
+ static irqreturn_t pm8941_pwrkey_irq(int irq, void *_data)
+ {
+ 	struct pm8941_pwrkey *pwrkey = _data;
+@@ -170,6 +262,11 @@
+ 	if (pwrkey->sw_debounce_time_us && !sts)
+ 		pwrkey->sw_debounce_end_time = ktime_add_us(ktime_get(),
+ 						pwrkey->sw_debounce_time_us);
++
++	if (pwrkey->short_code) {
++		pm8941_pwrkey_report_short_long(pwrkey, !!sts);
++		return IRQ_HANDLED;
++	}
+ 
+ 	/*
+ 	 * Simulate a press event in case a release event occurred without a
+@@ -224,6 +321,22 @@
+ {
+ 	struct pm8941_pwrkey *pwrkey = dev_get_drvdata(dev);
+ 
++	if (pwrkey->short_code) {
++		mutex_lock(&pwrkey->lock);
++		pwrkey->in_suspend = true;
++		pwrkey->wake_consumed = false;
++		if (pwrkey->long_reported) {
++			input_report_key(pwrkey->input, pwrkey->code, 0);
++			input_sync(pwrkey->input);
++		}
++		pwrkey->pressed = false;
++		pwrkey->last_status = false;
++		pwrkey->long_reported = false;
++		pwrkey->wake_suppressed = false;
++		mutex_unlock(&pwrkey->lock);
++		cancel_delayed_work_sync(&pwrkey->long_press_work);
++	}
++
+ 	if (device_may_wakeup(dev))
+ 		enable_irq_wake(pwrkey->irq);
+ 
+@@ -233,6 +346,13 @@
+ static int pm8941_pwrkey_resume(struct device *dev)
+ {
+ 	struct pm8941_pwrkey *pwrkey = dev_get_drvdata(dev);
++
++	if (pwrkey->short_code) {
++		mutex_lock(&pwrkey->lock);
++		pwrkey->in_suspend = false;
++		pwrkey->resume_grace_until = ktime_add_ms(ktime_get_boottime(), 1200);
++		mutex_unlock(&pwrkey->lock);
++	}
+ 
+ 	if (device_may_wakeup(dev))
+ 		disable_irq_wake(pwrkey->irq);
+@@ -333,7 +453,20 @@
+ 		return -ENOMEM;
+ 	}
+ 
++	mutex_init(&pwrkey->lock);
++	INIT_DELAYED_WORK(&pwrkey->long_press_work, pm8941_pwrkey_long_press_work);
++
+ 	input_set_capability(pwrkey->input, EV_KEY, pwrkey->code);
++	if (!of_property_read_u32(pdev->dev.of_node, "linux,short-press-code",
++				  &pwrkey->short_code) && pwrkey->short_code) {
++		if (of_property_read_u32(pdev->dev.of_node, "long-press-ms",
++					 &pwrkey->long_press_ms) ||
++		    !pwrkey->long_press_ms)
++			pwrkey->long_press_ms = 800;
++		pwrkey->wake_consumed = true;
++		input_set_capability(pwrkey->input, EV_KEY, pwrkey->short_code);
++		input_set_capability(pwrkey->input, EV_KEY, KEY_WAKEUP);
++	}
+ 
+ 	pwrkey->input->name = pwrkey->data->name;
+ 	pwrkey->input->phys = pwrkey->data->phys;
+@@ -416,6 +549,8 @@
+ {
+ 	struct pm8941_pwrkey *pwrkey = platform_get_drvdata(pdev);
+ 
++	if (pwrkey->short_code)
++		cancel_delayed_work_sync(&pwrkey->long_press_work);
+ 	if (pwrkey->data->supports_ps_hold_poff_config)
+ 		unregister_reboot_notifier(&pwrkey->reboot_notifier);
+ }
+--- a/drivers/pmdomain/qcom/rpmhpd.c
++++ b/drivers/pmdomain/qcom/rpmhpd.c
+@@ -977,6 +977,13 @@
+ 		return rpmh_write_async(pd->dev, state, &cmd, 1);
+ }
+ 
++static bool rpmhpd_is_dodge(void)
++{
++	/* The bootloader may replace the board compatible with qcom,sun. */
++	return of_machine_is_compatible("oneplus,dodge") ||
++	       of_machine_is_compatible("qcom,sun");
++}
++
+ static void to_active_sleep(struct rpmhpd *pd, unsigned int corner,
+ 			    unsigned int *active, unsigned int *sleep)
+ {
+@@ -1020,6 +1027,17 @@
+ 				&peer_sleep_corner);
+ 	}
+ 
++	/*
++	 * Keep MXC high while awake on Dodge, including votes from MXC_AO.
++	 * Let sync_state send both wake and sleep values so RPMh can cache
++	 * the pair. Only real non-AO consumers should hold MXC during sleep.
++	 */
++	if ((pd == &mxc || pd == &mxc_ao) && rpmhpd_is_dodge()) {
++		this_active_corner = pd->level_count - 1;
++		if (!pd->state_synced)
++			this_sleep_corner = 0;
++	}
++
+ 	active_corner = max(this_active_corner, peer_active_corner);
+ 
+ 	ret = rpmhpd_send_corner(pd, RPMH_ACTIVE_ONLY_STATE, active_corner,
+@@ -1246,6 +1264,8 @@
+ 		pd = rpmhpds[i];
+ 		if (!pd)
+ 			continue;
++		if (pd == &gfx && rpmhpd_is_dodge())
++			continue;
+ 
+ 		pd->state_synced = true;
+ 		if (pd->enabled)
+--- a/drivers/remoteproc/qcom_q6v5_pas.c
++++ b/drivers/remoteproc/qcom_q6v5_pas.c
+@@ -789,6 +789,10 @@
+ 		ret = of_reserved_mem_region_to_resource(pas->dev->of_node,
+ 							 pas->region_assign_idx + offset,
+ 							 &res);
++		if (ret == -ENODEV) {
++			pas->region_assign_size[offset] = 0;
++			continue;
++		}
+ 		if (ret) {
+ 			dev_err(pas->dev, "unable to resolve shareable memory-region index %d\n",
+ 				offset);
+@@ -834,6 +838,9 @@
+ 		return;
+ 
+ 	for (offset = 0; offset < pas->region_assign_count; ++offset) {
++		if (!pas->region_assign_size[offset])
++			continue;
++
+ 		perm.vmid = QCOM_SCM_VMID_HLOS;
+ 		perm.perm = QCOM_SCM_PERM_RW;
+ 
+@@ -1900,6 +1907,25 @@
+ 	.region_assign_idx = 2,
+ 	.region_assign_count = 2,
+ 	.region_assign_vmid = QCOM_SCM_VMID_MSS_MSA,
++};
++
++static const struct qcom_pas_data sm8750_adsp_resource = {
++	.crash_reason_smem = 423,
++	.firmware_name = "adsp.mdt",
++	.dtb_firmware_name = "adsp_dtb.mdt",
++	.pas_id = 1,
++	.dtb_pas_id = 0x24,
++	.minidump_id = 5,
++	.auto_boot = true,
++	.proxy_pd_names = (char*[]){
++		"lcx",
++		"lmx",
++		NULL
++	},
++	.load_state = "adsp",
++	.ssr_name = "lpass",
++	.sysmon_name = "adsp",
++	.ssctl_id = 0x14,
+ };
+ 
+ static const struct qcom_pas_data kaanapali_soccp_resource = {
+@@ -2073,6 +2099,7 @@
+ 	{ .compatible = "qcom,sm8650-cdsp-pas", .data = &sm8650_cdsp_resource },
+ 	{ .compatible = "qcom,sm8650-mpss-pas", .data = &sm8650_mpss_resource },
+ 	{ .compatible = "qcom,sm8750-mpss-pas", .data = &sm8750_mpss_resource },
++	{ .compatible = "qcom,sm8750-adsp-pas", .data = &sm8750_adsp_resource },
+ 	{ .compatible = "qcom,x1e80100-adsp-pas", .data = &x1e80100_adsp_resource },
+ 	{ .compatible = "qcom,x1e80100-cdsp-pas", .data = &x1e80100_cdsp_resource },
+ 	{ },

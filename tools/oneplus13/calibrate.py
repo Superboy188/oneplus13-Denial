@@ -16,7 +16,7 @@ import struct
 import subprocess
 import tempfile
 
-from stock import Fdt, boot_image, bounded, cells, dtbo_entries, split_dtbs, strings
+from stock import Fdt, boot_image, bounded, cells, dtbo_entries, select_oplus_overlay, split_dtbs, strings
 
 
 def digest(blob):
@@ -72,6 +72,17 @@ class UfdtTool:
             blob = (root / 'merged.dtb').read_bytes()
             Fdt(blob)
             return blob
+
+
+def check_overlay_identity(entries, cmdline, index):
+    """Use paired stock evidence only. Never use a RAM boot's base index here."""
+    projects = re.findall(r'(?:^|\s)oplusboot\.prjname=(\d+)(?=\s|$)', cmdline)
+    versions = re.findall(r'(?:^|\s)msm_drm\.dsi_display0=\S*?:PcbVersion-(0x[0-9a-fA-F]+):', cmdline)
+    if not projects and not versions:
+        return
+    if len(projects) != 1 or len(versions) != 1:
+        raise ValueError('Missing or ambiguous stock project or PCB version')
+    select_oplus_overlay(entries, int(projects[0]), int(versions[0], 16), boot_index=index)
 
 
 def selected_panel(cmdline):
@@ -227,10 +238,12 @@ def main():
     entries = dtbo_entries((args.stock / 'dtbo.img').read_bytes())
     if base_index >= len(bases) or overlay_index >= len(entries):
         raise ValueError('Actual boot index is outside stock table')
+    cmdline = (args.stock / 'cmdline.txt').read_text()
+    check_overlay_identity(entries, cmdline, overlay_index)
     ufdt = Ufdt(args.libufdt) if args.libufdt else UfdtTool(args.ufdt_tool)
     merged = ufdt.apply(bases[base_index].blob, entries[overlay_index]['tree'].blob)
     control = Fdt(merged)
-    panel = selected_panel((args.stock / 'cmdline.txt').read_text())
+    panel = selected_panel(cmdline)
     checks = {panel: compare_subtree(runtime, control, panel)}
     touch = [p for p, props in runtime.nodes.items()
              if props.get('compatible') == b'synaptics,tcm-spi-hbp\0' and props.get('status') == b'okay\0']

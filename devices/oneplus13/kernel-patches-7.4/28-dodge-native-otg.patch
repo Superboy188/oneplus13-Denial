@@ -1,0 +1,213 @@
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -16,6 +16,8 @@
+ #include <linux/soc/qcom/pmic_glink.h>
+ #include <linux/math.h>
+ #include <linux/units.h>
++#include <linux/usb.h>
++#include <linux/usb/role.h>
+ #include <linux/of.h>
+ #include <linux/spinlock.h>
+ #include <linux/string.h>
+@@ -32,9 +34,8 @@
+ MODULE_PARM_DESC(oneplus13_otg_supply_read, "Manual phone-only GET24/GET64; no supply setters");
+ 
+ static bool oneplus13_otg_auto;
+-module_param_named(oneplus13_otg_auto, oneplus13_otg_auto, bool, 0400);
+-MODULE_PARM_DESC(oneplus13_otg_auto,
+-                 "Desktop automatic OTG owner with event generation and 15s heartbeat watchdog");
++module_param_named(oneplus13_otg_native, oneplus13_otg_auto, bool, 0400);
++MODULE_PARM_DESC(oneplus13_otg_native, "Use the built-in Dodge Type-C source policy");
+ 
+ /* Manual one-shot VBUS experiment; never starts without an explicit sysfs store. */
+ static bool oneplus13_otg_supply_lease;
+@@ -393,7 +394,11 @@
+ 	unsigned int op13_otg_auto_generation;
+ 	unsigned int op13_otg_auto_start_generation;
+ 	bool op13_otg_auto_source;
+-	bool op13_otg_auto_started;
++	struct fwnode_handle *op13_connector;
++	struct notifier_block op13_usb_nb;
++	struct delayed_work op13_otg_check_work;
++	bool op13_host_source;
++	bool op13_otg_fw_detached;
+ 	bool op13_otg_auto_notifications_ready;
+ 	bool op13_otg_auto_starting;
+ 	bool op13_otg_auto_detach_pending;
+@@ -1796,6 +1801,9 @@
+ 			break;
+ 		case USB_ADAP_TYPE:
+ 			battmgr->usb.usb_type = le32_to_cpu(resp->intval.value);
++			/* Dodge predates the two SPR AVS entries in the Linux enum. */
++			if (battmgr->op13_gauge && battmgr->usb.usb_type == 9)
++				battmgr->usb.usb_type = POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID;
+ 			break;
+ 		default:
+ 			dev_warn(battmgr->dev, "unknown property %#x\n", property);
+@@ -1954,6 +1962,8 @@
+ 		qcom_battmgr_sm8350_callback(battmgr, data, len);
+ }
+ 
++static bool op13_otg_forward_allowed(struct qcom_battmgr *b);
++static bool op13_otg_can_send(void *context);
+ #include "oneplus13-otg-kernel.h"
+ 
+ static ssize_t op13_otg_show(struct device *dev, unsigned int property, char *buf)
+@@ -2036,7 +2046,7 @@
+ {
+ 	struct qcom_battmgr *battmgr = context;
+ 
+-	return battmgr->op13_otg_stopping ||
++	return READ_ONCE(battmgr->op13_otg_stopping) ||
+ 		ktime_get_boottime_ns() >= battmgr->op13_otg_supply_deadline;
+ }
+ 
+@@ -2051,7 +2061,7 @@
+ 	};
+ }
+ 
+-#include "oneplus13-otg-auto-kernel.h"
++#include "oneplus13-otg-native.h"
+ 
+ static void op13_otg_supply_restore_worker(struct work_struct *work)
+ {
+@@ -2059,8 +2069,10 @@
+ 		struct qcom_battmgr, op13_otg_supply_restore_work);
+ 	struct op13_otg_supply_io io = op13_otg_supply_io(battmgr);
+ 
+-	if (op13_otg_auto_watchdog_worker(battmgr))
++	if (battmgr->op13_connector) {
++		op13_otg_watchdog(battmgr);
+ 		return;
++	}
+ 	mutex_lock(&battmgr->lock);
+ 	if (battmgr->op13_otg_supply_lease.state == OP13_OTG_SUPPLY_ACTIVE ||
+ 	    battmgr->op13_otg_supply_lease.state == OP13_OTG_SUPPLY_ARMED)
+@@ -2175,7 +2187,6 @@
+ 	       oneplus13_otg_supply_lease_store);
+ 
+ static struct attribute *op13_otg_attrs[] = {
+-	&dev_attr_oneplus13_otg_auto.attr,
+ 	&dev_attr_oneplus13_otg_ap_enable.attr,
+ 	&dev_attr_oneplus13_otg_switch.attr,
+ 	&dev_attr_oneplus13_otg_lease.attr,
+@@ -2187,7 +2198,7 @@
+ 
+ static umode_t op13_otg_visible(struct kobject *kobj, struct attribute *attr, int n)
+ {
+-	if (!op13_otg_machine())
++	if (oneplus13_otg_auto || !op13_otg_machine())
+ 		return 0;
+ 	if (!oneplus13_otg_supply_read &&
+ 	    (attr == &dev_attr_oneplus13_otg_vbus_enable.attr ||
+@@ -2196,8 +2207,6 @@
+ 	if (attr == &dev_attr_oneplus13_otg_lease.attr &&
+ 	    !oneplus13_otg_lease_enabled)
+ 		return 0;
+-	if (attr == &dev_attr_oneplus13_otg_auto.attr && !oneplus13_otg_auto)
+-		return 0;
+ 	if (attr == &dev_attr_oneplus13_otg_supply_lease.attr &&
+ 	    !oneplus13_otg_supply_lease)
+ 		return 0;
+@@ -2225,7 +2234,11 @@
+ 		return;
+ 	}
+ 	ret = qcom_battmgr_request(battmgr, &req, sizeof(req));
+-	WRITE_ONCE(battmgr->op13_otg_auto_notifications_ready, !ret);
++	scoped_guard(spinlock_irqsave, &battmgr->op13_otg_lock) {
++		WRITE_ONCE(battmgr->op13_otg_auto_notifications_ready,
++			   !ret && battmgr->service_up);
++		op13_otg_kick(battmgr);
++	}
+ 	mutex_unlock(&battmgr->lock);
+ 	if (ret) {
+ 		dev_err(battmgr->dev, "failed to request power notifications\n");
+@@ -2262,6 +2275,15 @@
+ 			complete(&battmgr->op13_gauge_ack);
+ 		}
+ 		WRITE_ONCE(battmgr->service_up, false);
++		if (battmgr->op13_otg_pending) {
++			battmgr->op13_otg_error = -EHOSTDOWN;
++			battmgr->op13_otg_pending = false;
++			complete(&battmgr->op13_otg_ack);
++		}
++		if (battmgr->op13_connector && battmgr->op13_otg_poisoned) {
++			battmgr->op13_host_source = false;
++			op13_otg_change(battmgr, true);
++		}
+ 	}
+ 	spin_unlock_irqrestore(&battmgr->op13_otg_lock, flags);
+ }
+@@ -2375,7 +2397,8 @@
+ 	if (oneplus13_otg_auto &&
+ 	    (oneplus13_otg_lease_enabled || oneplus13_otg_supply_lease))
+ 		return dev_err_probe(dev, -EINVAL, "Conflicting OnePlus 13 OTG owners\n");
+-	INIT_WORK(&battmgr->op13_otg_auto_work, op13_otg_auto_detach_worker);
++	INIT_WORK(&battmgr->op13_otg_auto_work, op13_otg_auto_worker);
++	INIT_DELAYED_WORK(&battmgr->op13_otg_check_work, op13_otg_check);
+ 	mutex_init(&battmgr->lock);
+ 	init_completion(&battmgr->ack);
+ 	init_completion(&battmgr->op13_otg_ack);
+@@ -2493,6 +2516,9 @@
+ 	ret = devm_add_action_or_reset(dev, op13_otg_supply_remove, battmgr);
+ 	if (ret)
+ 		return ret;
++	ret = op13_otg_native_init(battmgr);
++	if (ret)
++		dev_warn(dev, "automatic OTG disabled: %d\n", ret);
+ 	ret = devm_add_action_or_reset(dev, op13_otg_auto_remove, battmgr);
+ 	if (ret)
+ 		return ret;
+@@ -2525,7 +2551,16 @@
+ 
+ static DEFINE_SIMPLE_DEV_PM_OPS(qcom_battmgr_pm_ops, NULL, op13_battmgr_resume);
+ 
++static void qcom_battmgr_shutdown(struct auxiliary_device *adev)
++{
++	struct qcom_battmgr *b = auxiliary_get_drvdata(adev);
++
++	if (b->op13_connector)
++		op13_otg_stop(b);
++}
++
+ static struct auxiliary_driver qcom_battmgr_driver = {
++	.shutdown = qcom_battmgr_shutdown,
+ 	.name = "pmic_glink_power_supply",
+ 	.driver.pm = pm_sleep_ptr(&qcom_battmgr_pm_ops),
+ 	.probe = qcom_battmgr_probe,
+--- a/drivers/power/supply/oneplus13-otg-kernel.h
++++ b/drivers/power/supply/oneplus13-otg-kernel.h
+@@ -37,13 +37,32 @@
+ 		spin_unlock_irqrestore(&battmgr->op13_otg_lock, flags);
+ 		return -EHOSTDOWN;
+ 	}
++	/* Last admission check before publishing an in-flight request.
++	 * A zero-baseline restore is still permitted during shutdown.
++	 */
++	if (battmgr->op13_connector && opcode == OP13_OTG_SET && *value &&
++	    !op13_otg_forward_allowed(battmgr)) {
++		spin_unlock_irqrestore(&battmgr->op13_otg_lock, flags);
++		return -ECANCELED;
++	}
+ 	reinit_completion(&battmgr->op13_otg_ack);
+ 	battmgr->op13_otg_error = 0;
+ 	battmgr->op13_otg_opcode = opcode;
+ 	battmgr->op13_otg_property = property;
+ 	battmgr->op13_otg_pending = true;
+ 	spin_unlock_irqrestore(&battmgr->op13_otg_lock, flags);
+-	ret = pmic_glink_send(battmgr->client, &request, sizeof(request));
++	if (battmgr->op13_connector && opcode == OP13_OTG_SET && *value) {
++		ret = pmic_glink_send_checked(battmgr->client, &request, sizeof(request),
++					     op13_otg_can_send);
++		if (ret == -ECANCELED) {
++			/* No request reached the wire. Rollback remains safe. */
++			guard(spinlock_irqsave)(&battmgr->op13_otg_lock);
++			battmgr->op13_otg_pending = false;
++			return ret;
++		}
++	} else {
++		ret = pmic_glink_send(battmgr->client, &request, sizeof(request));
++	}
+ 	if (!ret && !wait_for_completion_timeout(&battmgr->op13_otg_ack, HZ))
+ 		ret = -ETIMEDOUT;
+ 	spin_lock_irqsave(&battmgr->op13_otg_lock, flags);

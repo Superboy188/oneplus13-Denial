@@ -1,0 +1,38 @@
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -723,8 +723,11 @@
+ 	enum qcom_battmgr_unit unit = battmgr->unit;
+ 	int ret;
+ 
+-	if (!battmgr->service_up)
+-		return -EAGAIN;
++	/* Keep uevents intact until GLINK is ready. The enable worker
++	 * republishes all three supplies after subscribing to updates.
++	 */
++	if (!READ_ONCE(battmgr->service_up))
++		return battmgr->op13_gauge ? -ENODATA : -EAGAIN;
+ 
+ 	if (battmgr->op13_gauge) {
+ 		if (psp == POWER_SUPPLY_PROP_CYCLE_COUNT ||
+@@ -1230,8 +1233,8 @@
+ 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
+ 	int ret;
+ 
+-	if (!battmgr->service_up)
+-		return -EAGAIN;
++	if (!READ_ONCE(battmgr->service_up))
++		return battmgr->op13_gauge ? -ENODATA : -EAGAIN;
+ 
+ 	if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
+ 	    battmgr->variant == QCOM_BATTMGR_X1E80100)
+@@ -1353,8 +1356,8 @@
+ 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
+ 	int ret;
+ 
+-	if (!battmgr->service_up)
+-		return -EAGAIN;
++	if (!READ_ONCE(battmgr->service_up))
++		return battmgr->op13_gauge ? -ENODATA : -EAGAIN;
+ 
+ 	if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
+ 	    battmgr->variant == QCOM_BATTMGR_X1E80100)

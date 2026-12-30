@@ -6,7 +6,7 @@
     "Makefile": "46a3743d95aaf71bdce0b2c1d1f4ab184a4ba6224b86567ad300e090c712f2a8"
   },
   "source_files": {
-    "ir-dodge-spi.c": "7a7277a480aa7415b9d335c8622521c8d37f7251d465e3f68fbb9b157b0465a5",
+    "ir-dodge-spi.c": "78c81bcb3695ab8f08da7b9804549b496d42d81c9b2aef291dc1cadcb01cc75d",
     "dodge-ir-disabled.dtsi": "78c1bd77b7732d7665af1689431708d89f1c336c8a4851fdd0a820ad2bb0b32c"
   },
   "public_vendor_pin": "d50b305f7da9e14715a25120a4ac7b1a4b8b97c3",
@@ -29,6 +29,6 @@
   "hardware_qualified": false,
   "normal_phone_kernel_changed": false,
   "board_node_enabled": false,
-  "required_supply_microvolt": 3056000,
+  "supply_range_microvolt": [2960000, 3104000],
   "existing_provider_max_microvolt": 3008000
 }

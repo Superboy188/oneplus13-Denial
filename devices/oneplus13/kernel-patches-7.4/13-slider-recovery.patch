@@ -1,0 +1,91 @@
+--- a/drivers/input/misc/dodge-slider.c
++++ b/drivers/input/misc/dodge-slider.c
+@@ -9,6 +9,7 @@
+ #include <linux/ratelimit.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/unaligned.h>
++#include <linux/workqueue.h>
+ 
+ #define AK_ID			0x00
+ #define AK_SAMPLE		0x17
+@@ -25,6 +26,7 @@
+ 	struct i2c_client *client;
+ 	struct input_dev *input;
+ 	struct ratelimit_state limit;
++	struct delayed_work recover;
+ 	bool fault;
+ };
+ 
+@@ -127,7 +129,9 @@
+ 	if (ret) {
+ 		disable_irq_nosync(irq);
+ 		slider->fault = true;
+-		dev_err(&slider->client->dev, "slider IRQ paused until resume: %d\n", ret);
++		/* One retry after the existing IRQ budget resets. No idle polling. */
++		schedule_delayed_work(&slider->recover, slider->limit.interval);
++		dev_warn_ratelimited(&slider->client->dev, "slider IRQ paused: %d\n", ret);
+ 	}
+ 	return IRQ_HANDLED;
+ }
+@@ -145,6 +149,30 @@
+ 		return ret;
+ 	ret = dodge_update(slider);
+ 	return ret == -EAGAIN ? dodge_update(slider) : ret;
++}
++
++static void dodge_recover(struct work_struct *work)
++{
++	struct dodge_slider *slider = container_of(to_delayed_work(work),
++						  struct dodge_slider, recover);
++	int ret = dodge_start(slider);
++
++	if (ret) {
++		dev_err(&slider->client->dev, "slider recovery failed: %d\n", ret);
++		return;
++	}
++
++	slider->fault = false;
++	enable_irq(slider->client->irq);
++}
++
++static void dodge_cancel(void *data)
++{
++	struct dodge_slider *slider = data;
++
++	/* Stop the IRQ producer before draining the single retry. */
++	disable_irq(slider->client->irq);
++	cancel_delayed_work_sync(&slider->recover);
+ }
+ 
+ static void dodge_stop(void *arg)
+@@ -182,6 +210,7 @@
+ 	if (!slider || !input)
+ 		return -ENOMEM;
+ 	slider->client = client;
++	INIT_DELAYED_WORK(&slider->recover, dodge_recover);
+ 	slider->input = input;
+ 	ratelimit_state_init(&slider->limit, HZ, 12);
+ 	i2c_set_clientdata(client, slider);
+@@ -198,8 +227,11 @@
+ 	ret = input_register_device(input);
+ 	if (ret)
+ 		return ret;
+-	return devm_request_threaded_irq(dev, client->irq, NULL, dodge_irq,
+-					 IRQF_ONESHOT, dev_name(dev), slider);
++	ret = devm_request_threaded_irq(dev, client->irq, NULL, dodge_irq,
++					IRQF_ONESHOT, dev_name(dev), slider);
++	if (ret)
++		return ret;
++	return devm_add_action_or_reset(dev, dodge_cancel, slider);
+ }
+ 
+ static int dodge_suspend(struct device *dev)
+@@ -207,7 +239,7 @@
+ 	struct dodge_slider *slider = dev_get_drvdata(dev);
+ 	int ret;
+ 
+-	disable_irq(slider->client->irq);
++	dodge_cancel(slider);
+ 	ret = i2c_smbus_write_byte_data(slider->client, AK_MODE, 0);
+ 	/* A missing slider must not block system sleep. Resume resets it. */
+ 	if (ret)

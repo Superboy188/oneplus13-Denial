@@ -6,6 +6,7 @@ Host-only, public inputs only. This checks C field names/layout and all packet
 bytes independently of Python's packer. It does not validate display hardware.
 """
 import argparse
+from kernel_reference import kernel_identity
 import hashlib
 import json
 from pathlib import Path
@@ -35,18 +36,14 @@ def main():
     p.add_argument('--sanitize', action='store_true')
     p.add_argument('--keep-source', type=Path, help='Optional host inspection C source')
     p.add_argument('--dsi-source', type=Path, help='Patched DSI host (defaults to build working tree)')
+    p.add_argument('--upstream-7-4', action='store_true')
     a = p.parse_args()
     repo = Path(__file__).resolve().parents[2]
-    pin = json.loads((repo / 'devices/oneplus13/source.json').read_text())['kernel']['commit']
-    actual = subprocess.check_output(['git', '-C', str(a.kernel_source), 'rev-parse', 'HEAD'], text=True).strip()
-    if actual != pin:
-        raise ValueError('DSC reference source commit differs from the pinned kernel')
+    from kernel_reference import reference
+    pin, kernel_file = reference(a.kernel_source, a.upstream_7_4)
     fixture = json.loads((repo / 'devices/oneplus13/panel-aa569-120hz.json').read_text())
     pps = vendor_pps(fixture['on_packets'])
     cfg = decode_pps(pps)
-    def kernel_file(name):
-        return subprocess.check_output(['git', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-C', str(a.kernel_source),
-                                        'show', f'{pin}:{name}']).decode('utf-8')
     header = kernel_file('include/drm/display/drm_dsc.h')
     source = kernel_file('drivers/gpu/drm/display/drm_dsc_helper.c')
     function = extract_function(source, 'void drm_dsc_pps_payload_pack(')
@@ -70,7 +67,8 @@ def main():
         return (extract_function(text, 'static u8 dsi_dsc_1_2_first_line_bpg_offset(') +
                 extract_function(text, dsi_signature))
     patched_functions = dsi_functions(patched_dsi)
-    baseline_functions = dsi_functions(baseline_dsi).replace(
+    baseline_functions = (extract_function(baseline_dsi, dsi_signature) if a.upstream_7_4
+                          else dsi_functions(baseline_dsi)).replace(
         'dsi_dsc_1_2_first_line_bpg_offset', 'baseline_first_line_bpg_offset').replace(
         'dsi_populate_dsc_params', 'baseline_populate_dsc_params')
     # Replace only the transitive DP header. Keep the complete original DSC
@@ -180,7 +178,7 @@ int main(void) {
         raise ValueError('Real kernel PPS packer mismatch or ineffective bpp negative control')
     if bytes.fromhex(generated) != expected or bytes.fromhex(baseline) == expected:
         raise ValueError('DSI native422 RC calculation mismatch or ineffective baseline control')
-    report = {'scope': 'HOST_C_PPS_AND_DSI_RC_ONLY', 'hardware_tested': False, 'kernel_commit': actual,
+    report = {'scope': 'HOST_C_PPS_AND_DSI_RC_ONLY', 'hardware_tested': False, **kernel_identity(pin),
               'reference_header_sha256': original_header_sha,
               'compiled_header_sha256': hashlib.sha256(header.encode()).hexdigest(),
               'reference_function_sha256': hashlib.sha256(function.encode()).hexdigest(),

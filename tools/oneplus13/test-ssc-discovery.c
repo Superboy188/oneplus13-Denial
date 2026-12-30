@@ -1,0 +1,1 @@
+../../packaging/sensors/native/libssc/shutdown/test-ssc-discovery.c

@@ -1,0 +1,30 @@
+Subject: [PATCH] ASoC: codecs: wcd-mbhc-v2: convert fallback button thresholds to mV
+
+The button table is optional. When it is absent or too short, the
+fallback is in microvolts but the codec receives it as millivolts.
+For example, WCD939x scales the resulting 500000 by 2/25 and writes
+40000 to a six-bit field. This truncates to zero instead of 40.
+
+Use the same conversion for the fallback and the firmware values.
+Keep the existing missing-property diagnostic and do not select
+board-specific thresholds in the codec driver.
+
+--- a/sound/soc/codecs/wcd-mbhc-v2.c
++++ b/sound/soc/codecs/wcd-mbhc-v2.c
+@@ -1488,13 +1488,9 @@
+ 	if (ret)
+ 		dev_err(dev, "missing qcom,mbhc-buttons-vthreshold-microvolt entry\n");
+ 
+-	for (i = 0; i < WCD_MBHC_DEF_BUTTONS; i++) {
+-		if (ret) /* default voltage */
+-			cfg->btn_high[i] = 500000;
+-		else
+-			/* Micro to Milli Volts */
+-			cfg->btn_high[i] = cfg->btn_high[i]/1000;
+-	}
++	/* Codec callbacks expect millivolts, including the 500000 uV fallback. */
++	for (i = 0; i < WCD_MBHC_DEF_BUTTONS; i++)
++		cfg->btn_high[i] = (ret ? 500000 : cfg->btn_high[i]) / 1000;
+ 
+ 	return 0;
+ }

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=电池详情
+Name[en]=Battery Details
+Comment=查看双电芯电池健康度、循环、温度和电流
+Icon=battery-good
+Exec=/usr/bin/oneplus13-battery-details
+Categories=System;Monitor;
+Terminal=false

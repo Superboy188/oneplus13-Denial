@@ -1,0 +1,65 @@
+Base: denialwm/denial 3ad35d8718a6000a3343ff802e4b6fbf1976f07c
+
+--- a/plugins/denial_desktop/lib/src/widgets/session/mobile_power_menu.dart
++++ b/plugins/denial_desktop/lib/src/widgets/session/mobile_power_menu.dart
+@@ -16,10 +16,10 @@
+     show hapticsServiceProvider;
+ import 'package:denial_flutter_sdk/tokens.dart';
+ 
+-/// The phone's power menu: lock, restart Denial, restart and power off as
++/// The phone's power menu: lock, suspend, restart and power off as
+-/// round buttons on one glass island. All but lock ask for a second tap on
+-/// the same button, which lights up and says so. Restarting Denial is left
+-/// out while locked: Denial starts unlocked.
++/// round buttons on one glass island. Restart and power off require a
++/// second tap. Lock and suspend close the menu immediately.
++/// Keep four slots so the controls fit a portrait display.
+ void showMobilePowerMenu(WidgetRef ref) {
+   final controller = ref.read(sessionPowerProvider.notifier);
+   // A confirmation left from a menu closed while it asked starts over.
+@@ -44,7 +44,7 @@
+ 
+   static const List<SessionPowerAction> _actions = [
+     SessionPowerAction.lock,
+-    SessionPowerAction.restartDenial,
++    SessionPowerAction.suspend,
+     SessionPowerAction.reboot,
+     SessionPowerAction.powerOff,
+   ];
+@@ -68,17 +68,11 @@
+   @override
+   Widget build(BuildContext context, WidgetRef ref) {
+     final state = ref.watch(sessionPowerProvider);
+-    final locked = ref.watch(
+-      shellControllerProvider.select((shell) => shell.locked),
+-    );
+-    final actions = locked
+-        ? _actions.where((action) => action != SessionPowerAction.restartDenial)
+-        : _actions;
++    const actions = _actions;
+     final theme = ShellTheme.of(context);
+     final l10n = context.l10n;
+     final armed = state.confirmationAction;
+     final note = switch (armed) {
+-      SessionPowerAction.restartDenial => l10n.mobilePowerTapToRestartDenial,
+       SessionPowerAction.reboot => l10n.mobilePowerTapToRestart,
+       SessionPowerAction.powerOff => l10n.mobilePowerTapToPowerOff,
+       _ when state.error != null => l10n.powerSessionRequestError,
+@@ -215,7 +209,7 @@
+         : Motion.tile;
+     final label = switch (widget.action) {
+       SessionPowerAction.lock => l10n.powerActionLock,
+-      SessionPowerAction.restartDenial => l10n.powerActionRestartDenial,
++      SessionPowerAction.suspend => l10n.powerActionSuspend,
+       SessionPowerAction.reboot => l10n.powerActionRestart,
+       _ => l10n.powerActionPowerOff,
+     };
+@@ -271,7 +265,7 @@
+ 
+   static IconData _icon(SessionPowerAction action) => switch (action) {
+     SessionPowerAction.lock => Icons.lock_rounded,
+-    SessionPowerAction.restartDenial => Icons.refresh_rounded,
++    SessionPowerAction.suspend => Icons.bedtime_rounded,
+     SessionPowerAction.reboot => Icons.restart_alt_rounded,
+     _ => Icons.power_settings_new_rounded,
+   };

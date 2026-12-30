@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Execute the real static SPR runtime with host MMIO, PM and firmware substitutes."""
 import argparse
+from kernel_reference import kernel_identity
 import hashlib
 import importlib.util
 import json
@@ -19,11 +20,11 @@ def main():
     p.add_argument('--output', required=True, type=Path)
     p.add_argument('--sanitize', action='store_true')
     p.add_argument('--cc', nargs='+', default=['gcc'])
+    p.add_argument('--upstream-7-4', action='store_true')
     a = p.parse_args()
     repo = Path(__file__).resolve().parents[2]
-    pin = json.loads((repo/'devices/oneplus13/source.json').read_text())['kernel']['commit']
-    if subprocess.check_output(['git', '-C', str(a.kernel_source), 'rev-parse', 'HEAD'], text=True).strip() != pin:
-        raise ValueError('Kernel pin mismatch')
+    from kernel_reference import reference
+    pin, _ = reference(a.kernel_source, a.upstream_7_4)
     tree = a.patched_source or a.kernel_source
     prefix = tree/'drivers/gpu/drm/msm/disp/dpu1'
     component = repo/'devices/oneplus13/kernel/spr-aa569'
@@ -112,7 +113,8 @@ static struct device_node*of_find_node_by_path(const char*s){CHECK(!strcmp(s,"/"
 static void of_node_put(struct device_node*n){CHECK(n==&root_node);}
 static int of_property_read_string(struct device_node*n,const char*s,const char**out){CHECK(n==&root_node);if(!strcmp(s,"model"))*out=root_model;else {CHECK(!strcmp(s,"chassis-type"));*out=root_chassis;}return *out?0:-EINVAL;}
 static bool of_device_is_compatible(struct device_node*n,const char*s){if(n==&root_node){if(!strcmp(s,"qcom,sun"))return machine&&!root_compiled;CHECK(!strcmp(s,"oneplus,dodge")||!strcmp(s,"qcom,sm8750"));return machine&&root_compiled;}CHECK(!strcmp(s,"qcom,sm8750-dpu"));return n->target;}
-static bool of_property_read_bool(struct device_node*n,const char*s){if(!strcmp(s,"resets"))return n->reset;CHECK(!strcmp(s,"oneplus,aa569-static-spr"));return n->optin;}
+static bool of_property_present(struct device_node*n,const char*s){CHECK(!strcmp(s,"resets"));return n->reset;}
+static bool of_property_read_bool(struct device_node*n,const char*s){CHECK(!strcmp(s,"oneplus,aa569-static-spr"));return n->optin;}
 static int dev_err_probe(struct device*d,int ret,const char*fmt){(void)d;(void)fmt;return ret;}
 struct firmware {const u8*data;size_t size;};
 static struct firmware fw;static int fw_error,requests,releases;static bool alloc_fail;
@@ -239,7 +241,7 @@ int main(void){
     if '|| dpu_kms->aa569_spr' not in extract(crtc,'static struct msm_display_topology dpu_crtc_get_topology('):
         raise ValueError('SPR resource ownership must not depend on CTM/gamma')
     report = {'scope': 'HOST_C_STATIC_SPR_RUNTIME_ONLY', 'hardware_tested': False,
-              'kernel_commit': pin, 'sanitizers': a.sanitize,
+              **kernel_identity(pin), 'sanitizers': a.sanitize,
               'backend': 'QUIESCENT_FIXED_PROFILE_MMIO_NO_DMA',
               'all_pipe_udc_preflight_before_any_write': True, 'powered_idle_guards': True,
               'physical_spr_addresses': ['0xae6a400','0xae6b400','0xae6c400','0xae6d400'],

@@ -1,0 +1,531 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* Wiring from the working Dodge graph, using v7.4 labels throughout. */
+/* Match the board selector in the boot-tested PJZ110 image. */
+/ {
+	qcom,msm-id = <0x0100026a 0x00020000>;
+	qcom,board-id = <0 0>;
+};
+
+&vreg_l11b_1p0 {
+	regulator-boot-on;
+	regulator-always-on;
+};
+
+&qupv3_2 { status = "okay"; };
+
+&uart14 {
+	pinctrl-0 = <&qup_uart14_default>, <&qup_uart14_cts_rts>;
+	status = "okay";
+
+	bluetooth {
+		compatible = "qcom,wcn7860-bt";
+		max-speed = <3200000>;
+		vddrfacmn-supply = <&vreg_pmu_rfa_cmn>;
+		vddaon-supply = <&vreg_pmu_aon_0p59>;
+		vddwlcx-supply = <&vreg_pmu_wlcx_0p8>;
+		vddwlmx-supply = <&vreg_pmu_wlmx_0p85>;
+		vddrfa0p8-supply = <&vreg_pmu_rfa_0p8>;
+		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
+		vddrfa1p8-supply = <&vreg_pmu_rfa_1p8>;
+	};
+};
+
+&remoteproc_adsp {
+	firmware-name = "qcom/sm8750/erhai/adsp.mdt",
+			"qcom/sm8750/erhai/adsp_dtb.mdt";
+	status = "okay";
+};
+
+/ {
+	battery: battery {
+		compatible = "simple-battery";
+		charge-full-design-microamp-hours = <6000000>;
+	};
+
+	dodge_glink: pmic-glink {
+		monitored-battery = <&battery>;
+		compatible = "qcom,sm8750-pmic-glink", "qcom,sm8550-pmic-glink",
+			     "qcom,pmic-glink";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		connector@0 {
+			compatible = "usb-c-connector";
+			reg = <0>;
+			power-role = "dual";
+			data-role = "dual";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+				port@0 {
+					reg = <0>;
+					dodge_hs: endpoint {
+						remote-endpoint = <&usb_dwc3_hs>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+					dodge_ss: endpoint {
+						remote-endpoint = <&usb_dp_qmpphy_out>;
+					};
+				};
+
+				port@2 {
+					reg = <2>;
+					dodge_sbu: endpoint {
+						remote-endpoint = <&wcd_usbss_sbu>;
+					};
+				};
+			};
+		};
+	};
+};
+
+&usb {
+	dr_mode = "otg";
+	role-switch-default-mode = "device";
+};
+&usb_dwc3_hs { remote-endpoint = <&dodge_hs>; };
+&usb_dp_qmpphy_out { remote-endpoint = <&dodge_ss>; };
+
+&tlmm {
+	wcd_default: wcd-reset-n-active-state {
+		pins = "gpio101";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-disable;
+		output-low;
+	};
+};
+
+/* SM8750 VA macro runs at 9.6 MHz. Preserve the driver's divide-by-two
+ * clock without enabling any additional microphone pins or supplies.
+ */
+&lpass_vamacro {
+	qcom,dmic-sample-rate = <4800000>;
+};
+
+&swr1 {
+	status = "okay";
+
+	/* WCD9395 RX */
+	wcd_rx: codec@0,4 {
+		compatible = "sdw20217010e00";
+		reg = <0 4>;
+
+		/*
+		 * WCD9395 RX Port 1 (HPH_L/R)      <=> SWR1 Port 1 (HPH_L/R)
+		 * WCD9395 RX Port 2 (CLSH)         <=> SWR1 Port 2 (CLSH)
+		 * WCD9395 RX Port 3 (COMP_L/R)     <=> SWR1 Port 3 (COMP_L/R)
+		 * WCD9395 RX Port 4 (LO)           <=> SWR1 Port 4 (LO)
+		 * WCD9395 RX Port 5 (DSD_L/R)      <=> SWR1 Port 5 (DSD_L/R)
+		 * WCD9395 RX Port 6 (HIFI_PCM_L/R) <=> SWR1 Port 9 (HIFI_PCM_L/R)
+		 */
+		qcom,rx-port-mapping = <1 2 3 4 5 9>;
+	};
+};
+
+&swr2 {
+	/* Port 1 is output. The four TX inputs occupy ports 2 through 5. */
+	qcom,dout-ports = <1>;
+	qcom,ports-sinterval-low =	/bits/ 8 <0x00 0x01 0x01 0x03 0x03>;
+	qcom,ports-offset1 =		/bits/ 8 <0x00 0x00 0x00 0x01 0x01>;
+	qcom,ports-offset2 =		/bits/ 8 <0x00 0x00 0x00 0x00 0x00>;
+	qcom,ports-hstart =		/bits/ 8 <0xff 0xff 0xff 0xff 0xff>;
+	qcom,ports-hstop =		/bits/ 8 <0xff 0xff 0xff 0xff 0xff>;
+	qcom,ports-word-length =	/bits/ 8 <0xff 0xff 0xff 0xff 0xff>;
+	qcom,ports-block-pack-mode =	/bits/ 8 <0xff 0xff 0xff 0xff 0xff>;
+	qcom,ports-block-group-count =	/bits/ 8 <0xff 0xff 0xff 0xff 0xff>;
+	qcom,ports-lane-control =	/bits/ 8 <0xff 0x01 0x02 0x00 0x00>;
+
+	status = "okay";
+
+	/* WCD9395 TX */
+	wcd_tx: codec@0,3 {
+		compatible = "sdw20217010e00";
+		reg = <0 3>;
+
+		/*
+		 * WCD9395 TX Port 1 (ADC1,2,3,4)         <=> SWR2 Port 2 (TX SWR_INPUT 0,1,2,3)
+		 * WCD9395 TX Port 2 (ADC3,4 & DMIC0,1)   <=> SWR2 Port 2 (TX SWR_INPUT 0,1,2,3)
+		 * WCD9395 TX Port 3 (DMIC0,1,2,3 & MBHC) <=> SWR2 Port 3 (TX SWR_INPUT 4,5,6,7)
+		 * WCD9395 TX Port 4 (DMIC4,5,6,7)        <=> SWR2 Port 4 (TX SWR_INPUT 8,9,10,11)
+		 */
+		qcom,tx-port-mapping = <2 2 3 4>;
+	};
+};
+
+/* The WCD requires both SoundWire devices even for capture only. */
+/ {
+	wcd939x: audio-codec {
+		compatible = "qcom,wcd9395-codec", "qcom,wcd9390-codec";
+
+		pinctrl-0 = <&wcd_default>;
+		pinctrl-names = "default";
+
+		qcom,micbias1-microvolt = <2700000>;
+		qcom,micbias2-microvolt = <2700000>;
+		qcom,micbias3-microvolt = <2700000>;
+		qcom,micbias4-microvolt = <2700000>;
+		/* WCD9395 button ladder from the PJZ110 machine calibration. */
+		qcom,mbhc-buttons-vthreshold-microvolt =
+			<130000 131000 253000 425000 426000 426000 426000 426000>;
+		qcom,rx-device = <&wcd_rx>;
+		qcom,tx-device = <&wcd_tx>;
+
+		reset-gpios = <&tlmm 101 GPIO_ACTIVE_LOW>;
+
+		vdd-buck-supply = <&vreg_l15b_1p8>;
+		vdd-rxtx-supply = <&vreg_l15b_1p8>;
+		vdd-io-supply = <&vreg_l15b_1p8>;
+		vdd-mic-bias-supply = <&vreg_bob1>;
+		/* PJZ110 supplies PX from L2I at 1.2 V. */
+		vdd-px-supply = <&vreg_l2i_1p2>;
+
+		#sound-dai-cells = <1>;
+	};
+};
+
+
+&i2c_master_hub_0 { status = "okay"; };
+
+&i2c_hub_4 {
+	status = "okay";
+
+	amp0: audio-codec@34 {
+		compatible = "awinic,aw88461";
+		reg = <0x34>;
+		#sound-dai-cells = <0>;
+		reset-gpios = <&tlmm 2 GPIO_ACTIVE_LOW>;
+		sound-name-prefix = "Amp0";
+		awinic,audio-channel = <0>;
+		firmware-name = "awinic/oneplus13/aw88461_acf.bin";
+	};
+
+	amp1: audio-codec@35 {
+		compatible = "awinic,aw88461";
+		reg = <0x35>;
+		#sound-dai-cells = <0>;
+		reset-gpios = <&tlmm 164 GPIO_ACTIVE_LOW>;
+		sound-name-prefix = "Amp1";
+		awinic,audio-channel = <1>;
+		firmware-name = "awinic/oneplus13/aw88461_acf.bin";
+	};
+};
+
+&tlmm {
+	dodge_i2s: oneplus13-mi2s-active {
+		pin121 { pins = "gpio121"; function = "i2s1_sck"; drive-strength = <4>; bias-disable; };
+		pin122 { pins = "gpio122"; function = "i2s1_data0"; drive-strength = <4>; bias-disable; };
+		pin123 { pins = "gpio123"; function = "i2s1_ws"; drive-strength = <4>; bias-disable; };
+		pin124 { pins = "gpio124"; function = "i2s1_data1"; drive-strength = <4>; bias-disable; };
+	};
+
+	dodge_i2s_sleep: oneplus13-mi2s-sleep {
+		pins = "gpio121", "gpio122", "gpio123", "gpio124";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	dodge_nfc_irq: nfc-irq-active-state {
+		pins = "gpio75";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	dodge_nfc_enable: nfc-enable-active-state {
+		pins = "gpio34", "gpio35";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	dodge_nfc_sleep: nfc-sleep-state {
+		pins = "gpio34", "gpio35";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+&q6apmbedai {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	dai@12 {
+		reg = <SECONDARY_MI2S_RX>;
+		clocks = <&q6prmcc LPASS_CLK_ID_SEC_MI2S_IBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
+		clock-names = "bclk";
+	};
+};
+
+/ {
+	sound {
+		compatible = "oneplus,dodge-sndcard", "qcom,sm8750-sndcard", "qcom,sm8450-sndcard";
+		model = "OnePlus13-Audio-Probe";
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&dodge_i2s>;
+		pinctrl-1 = <&dodge_i2s_sleep>;
+
+		audio-routing = "AMIC1", "MIC BIAS1",
+				"AMIC2", "MIC BIAS2",
+				"AMIC3", "MIC BIAS4",
+				"AMIC4", "MIC BIAS3",
+				"AMIC5", "MIC BIAS1",
+				"TX SWR_INPUT0", "ADC1_OUTPUT",
+				"TX SWR_INPUT1", "ADC2_OUTPUT",
+				"TX SWR_INPUT2", "ADC3_OUTPUT",
+				"TX SWR_INPUT3", "ADC4_OUTPUT";
+
+		wcd-capture-dai-link {
+			link-name = "WCD Capture";
+			convert-rate = <48000>;
+			convert-channels = <2>;
+			convert-sample-format = "s24_le";
+
+			codec {
+				sound-dai = <&wcd939x 1>, <&swr2 1>, <&lpass_txmacro 0>;
+			};
+
+			cpu {
+				sound-dai = <&q6apmbedai TX_CODEC_DMA_TX_3>;
+			};
+
+			platform {
+				sound-dai = <&q6apm>;
+			};
+		};
+
+		oneplus13-speaker-playback-dai-link {
+			link-name = "Speaker Playback";
+			dai-format = "i2s";
+			convert-rate = <48000>;
+			convert-channels = <2>;
+			convert-sample-format = "s16_le";
+
+			cpu { sound-dai = <&q6apmbedai SECONDARY_MI2S_RX>; };
+			platform { sound-dai = <&q6apm>; };
+			codec { sound-dai = <&amp0>, <&amp1>; };
+		};
+	};
+};
+
+&i2c0 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	/* GPIO174 is a falling-edge VBAT fault monitor. Never drive it as VEN. */
+	nfc@28 {
+		compatible = "nxp,nxp-nci-i2c";
+		reg = <0x28>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <75 IRQ_TYPE_EDGE_RISING>;
+		wakeup-source;
+		enable-gpios = <&tlmm 34 GPIO_ACTIVE_HIGH>;
+		pinctrl-0 = <&dodge_nfc_irq>, <&dodge_nfc_enable>;
+		pinctrl-1 = <&dodge_nfc_sleep>;
+		pinctrl-names = "default", "sleep";
+	};
+};
+
+/* Production L9B range. Only SPI5 MOSI is routed. */
+&vreg_l9b_2p9 {
+	regulator-max-microvolt = <3104000>;
+};
+
+&tlmm {
+	dodge_ir_active: dodge-ir-mosi-active-state {
+		pins = "gpio53";
+		function = "qup1_se5";
+		drive-strength = <6>;
+		bias-disable;
+	};
+
+	dodge_ir_sleep: dodge-ir-mosi-sleep-state {
+		pins = "gpio53";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-low;
+	};
+};
+
+&spi5 {
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&dodge_ir_active>;
+	pinctrl-1 = <&dodge_ir_sleep>;
+	status = "okay";
+
+	ir@0 {
+		compatible = "oneplus,dodge-ir-experimental";
+		reg = <0>;
+		spi-max-frequency = <5000000>;
+		irda_regulator-supply = <&vreg_l9b_2p9>;
+	};
+};
+
+&i2c5 { status = "disabled"; };
+
+/* Same signed video image and carveout as the standalone Iris probe. */
+&iris {
+	firmware-name = "qcom/sm8750/oneplus/dodge/vpu35_4v.mbn";
+	status = "okay";
+};
+
+/* Stock PM8550 masks 0x9 and 0x6 use zero-based channels. Mainline is
+ * one-based and takes a total current per group. Start below OEM maxima.
+ */
+#include <dt-bindings/leds/common.h>
+&pm8550_flash {
+	status = "okay";
+
+	led-0 {
+		function = LED_FUNCTION_FLASH;
+		function-enumerator = <0>;
+		color = <LED_COLOR_ID_WHITE>;
+		led-sources = <1>, <4>;
+		led-max-microamp = <100000>;
+		flash-max-microamp = <400000>;
+		flash-max-timeout-us = <200000>;
+	};
+
+	led-1 {
+		function = LED_FUNCTION_FLASH;
+		function-enumerator = <1>;
+		color = <LED_COLOR_ID_WHITE>;
+		led-sources = <2>, <3>;
+		led-max-microamp = <100000>;
+		flash-max-microamp = <400000>;
+		flash-max-timeout-us = <200000>;
+	};
+};
+
+/* PJZ110 AK09970 */
+&tlmm {
+	dodge_slider_irq: slider-irq-state {
+		pins = "gpio97";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+};
+
+&i2c_hub_9 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	slider@10 {
+		compatible = "oneplus,dodge-ak09970";
+		reg = <0x10>;
+		vdd-supply = <&vreg_l1b_1p8>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&dodge_slider_irq>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <97 IRQ_TYPE_LEVEL_LOW>;
+	};
+};
+
+/* No provider probe either until electrical review. */
+#define DODGE_HAPTICS_STATUS "disabled"
+&pmk8550 {
+	hap_cfg_sdam: nvram@9d00 {
+		compatible = "qcom,spmi-sdam";
+		reg = <0x9d00>;
+		read-only;
+		status = DODGE_HAPTICS_STATUS;
+	};
+};
+
+&pmih0108 {
+	hv-haptics@f000 {
+		compatible = "qcom,pmih0108-haptics", "qcom,spmi-haptics";
+		reg = <0xf000>, <0xf100>;
+		reg-names = "cfg", "ptn";
+		interrupts = <0x7 0xf0 0x1 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "fifo-empty";
+		qcom,lra-period-us = <7690>;
+		qcom,vmax-microvolt = <2400000>;
+		nvmem = <&hap_cfg_sdam>;
+		nvmem-names = "hap_cfg_sdam";
+		power-supplies = <&dodge_glink>;
+		qcom,flash-controller = <&pm8550_flash>;
+		qcom,vbat-low-soc = <5>;
+		qcom,vbat-low-soc-cold = <20>;
+		qcom,vbat-low-temp = <(-50)>;
+		status = DODGE_HAPTICS_STATUS;
+	};
+};
+#undef DODGE_HAPTICS_STATUS
+
+/* QCE is shared with secure firmware and upstream marks it BROKEN. */
+&crypto {
+	status = "disabled";
+};
+
+/* The production firmware supplies a synthetic PrimeCell ID for this
+ * trace aggregator. Linux cannot identify it by reading the AMBA IDs.
+ */
+&{/soc@0/tn@109ab000} {
+	status = "disabled";
+};
+
+/* PJZ110 23821/0x28. Sun's WCD USB charge pump is supplied by L15B.
+ * Neither the base nor the production overlay specifies a reset GPIO.
+ */
+&i2c3 {
+	status = "okay";
+
+	wcd_usbss: typec-mux@e {
+		compatible = "qcom,wcd9395-usbss", "qcom,wcd9390-usbss";
+		reg = <0xe>;
+		vdd-supply = <&vreg_l15b_1p8>;
+		mode-switch;
+		orientation-switch;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				wcd_usbss_sbu: endpoint {
+					remote-endpoint = <&dodge_sbu>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+				wcd_usbss_headset: endpoint {
+					remote-endpoint = <&wcd_headset>;
+				};
+			};
+		};
+	};
+};
+
+&wcd939x {
+	mode-switch;
+	orientation-switch;
+
+	port {
+		wcd_headset: endpoint {
+			remote-endpoint = <&wcd_usbss_headset>;
+		};
+	};
+};
+
+&mdss_dp0 {
+	status = "okay";
+};
+
+&pmih0108_eusb2_repeater {
+	qcom,tune-usb2-amplitude = /bits/ 8 <0xe>;
+	qcom,tune-usb2-disc-thres = /bits/ 8 <0x7>;
+	/* Raw register 0x54 index 4 is -2000 basis points. */
+	qcom,squelch-detector-bp = <(-2000)>;
+	qcom,tune-usb2-preem = /bits/ 8 <0x4>;
+};

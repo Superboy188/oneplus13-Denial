@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Compile actual backported CCI clock/timing functions; no phone access."""
 import argparse
+from kernel_reference import kernel_identity
 import hashlib
 import importlib.util
 import json
@@ -59,9 +60,21 @@ def main():
     parser.add_argument('--kernel-source', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--sanitize', action='store_true')
+    parser.add_argument('--upstream-7-4', action='store_true')
     args = parser.parse_args()
-    lock = validate_source(args.kernel_source)
-    validate_patch_roundtrip(args.kernel_source, lock)
+    if args.upstream_7_4:
+        from kernel_reference import reference
+        version, original = reference(args.kernel_source, True)
+        hashes = {}
+        for name in ('drivers/i2c/busses/i2c-qcom-cci.c', 'drivers/i2c/busses/Kconfig'):
+            data = (args.kernel_source / name).read_bytes()
+            if data != original(name).encode():
+                raise ValueError(f'Unexpected change to upstream CCI: {name}')
+            hashes[name] = hashlib.sha256(data).hexdigest()
+        lock = {'kernel_pin': version, 'generated_files': hashes, 'patch_sha256': None}
+    else:
+        lock = validate_source(args.kernel_source)
+        validate_patch_roundtrip(args.kernel_source, lock)
     source = (args.kernel_source / 'drivers/i2c/busses/i2c-qcom-cci.c').read_text()
     helper = importlib.util.spec_from_file_location('cci_extract', Path(__file__).with_name('check-display.py'))
     module = importlib.util.module_from_spec(helper)
@@ -169,8 +182,8 @@ int main(void)
         subprocess.run([str(executable)], check=True)
     report = {'scope':'OFFLINE_ACTUAL_CCI_C_FUNCTIONS', 'hardware_tested':False,
         'pass':True, 'patch_sha256':lock['patch_sha256'],
-        'kernel_commit':lock['kernel_pin'], 'sanitizers':args.sanitize,
-        'pinned_base_patch_roundtrip':True,
+        **kernel_identity(lock['kernel_pin']), 'sanitizers':args.sanitize,
+        'pinned_base_patch_roundtrip':not args.upstream_7_4,
         'generated_files':lock['generated_files'], 'sm8750_required_rate_hz':37500000,
         'unknown_rates_rejected':True, 'legacy_19_2mhz_controls':True,
         'mixed_master_modes_checked':True, 'opp_failure_propagated':True,

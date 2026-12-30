@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Compile real AA569 component callbacks with host-only, fault-injected I/O."""
 import argparse
+from kernel_reference import kernel_identity
 import hashlib
 import importlib.util
 import json
@@ -23,6 +24,7 @@ def main():
     p.add_argument('--output', required=True, type=Path)
     p.add_argument('--sanitize', action='store_true')
     p.add_argument('--keep-source', type=Path)
+    p.add_argument('--upstream-7-4', action='store_true')
     a = p.parse_args()
     repo = Path(__file__).resolve().parents[2]
     fixture = json.loads((repo/'devices/oneplus13/panel-aa569-120hz.json').read_text())
@@ -31,11 +33,9 @@ def main():
     generated = load('panel_generator', Path(__file__).with_name('generate-panel.py')).generate(fixture)
     if (panel_dir/'aa569-data.h').read_text() != generated:
         raise ValueError('Generated public AA569 header is stale')
-    pin = json.loads((repo/'devices/oneplus13/source.json').read_text())['kernel']['commit']
-    if subprocess.check_output(['git', '-C', str(a.kernel_source), 'rev-parse', 'HEAD'], text=True).strip() != pin:
-        raise ValueError('Kernel header source does not match pin')
-    header = subprocess.check_output(['git', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false',
-        '-C', str(a.kernel_source), 'show', pin+':include/drm/display/drm_dsc.h']).decode()
+    from kernel_reference import reference
+    pin, original = reference(a.kernel_source, a.upstream_7_4)
+    header = original('include/drm/display/drm_dsc.h')
     header = header.replace('#include <drm/display/drm_dp.h>', '')
     extract = load('display_check', Path(__file__).with_name('check-display.py')).extract_function
     callbacks = '\n'.join(extract(source, x) for x in [
@@ -244,7 +244,7 @@ int main(void) {
     if power != expected_power or not output[-1].startswith('OK '):
         raise ValueError('C power/reset/wait order differs from stock sequence')
     result = {'scope': 'HOST_C_PANEL_COMPONENT_ONLY', 'hardware_tested': False,
-              'source_commit': fixture['source_commit'], 'kernel_commit': pin,
+              'source_commit': fixture['source_commit'], **kernel_identity(pin),
               'panel_source_sha256': hashlib.sha256(source.encode()).hexdigest(),
               'sanitizers': a.sanitize, 'public_on_packets_match': 150,
               'public_off_packets_match': 3, 'fixed_brightness_dbv': 1433,

@@ -1,0 +1,18 @@
+{
+  "Makefile": "006f3bc6f68b3388146e9cf00acdd15d2a37cd6ab1537b786d86fb37c15c0b27",
+  "drivers/gpu/drm/display/drm_dsc_helper.c": "a4d0df3f61fff2846a94f95928e2267e76f3b2c4c6cd57d2920f7b0dc7367fef",
+  "drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c": "def0a013e376ad87b49565f4ab133bd81625836cf6b30c389846c278a5d731f1",
+  "drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c": "b8218a599680cfb7cf9ece302e73c5ebfbefa9e07be2d64429dbd725c4ceff92",
+  "drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dsc_1_2.c": "59b2a3b59de21d74d64832ca1b08ce35ce0b3ecd441c00bd4735d0d0b125ea42",
+  "drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c": "ed427b5536a45942e52aa6039662f2a26ac72084cc379277311cb0439b499dc0",
+  "drivers/gpu/drm/msm/dsi/dsi_host.c": "3a4f00a65cfa962cd04721e21bda17d8221c25a733a3ecbf7b2f366f23ec3dc6",
+  "drivers/gpu/drm/msm/dsi/dsi_manager.c": "90f1ef47327b71bc8546c1aae2fad0e978d4460db78270dab384dddd8198f2cf",
+  "drivers/gpu/drm/msm/dsi/phy/dsi_phy.c": "92e3a20137cfc9b0df8a577ac12b91dbd0a585c6062ce0df33ba3a85dc7c0b96",
+  "drivers/gpu/drm/msm/dsi/phy/dsi_phy.h": "5e94636e9f63c21841660d2d77864b4f861dad254d893854a3096c5c89ebd8ef",
+  "drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c": "160fe610d9e1b11f736f9a56bae329d85bc5cae8915fa5092266fea4c74efc79",
+  "drivers/i2c/busses/Kconfig": "3ad57ba65ffe2f1bc2c7aed925494dfdf0cc7df4d1c44f034820e78dd06b8952",
+  "drivers/i2c/busses/i2c-qcom-cci.c": "f501c64b1cb7cc083f4726b82283a3fbb68f0635250526859ed1758c3d077a46",
+  "include/drm/display/drm_dsc.h": "f57cf45be321cdf4def25491ef54e2adfef9627c18cebc53bd9e2acd0fd2a394",
+  "include/drm/display/drm_dsc_helper.h": "dd0a8f30ee0c78d5ff61081f7dd928e85fd58436f6f41367e8d927ed36014f08",
+  "include/video/mipi_display.h": "36fc5778eda7503f25df5d75dcd8dd70e9bf7df20b387b3adcd05185391f23ab"
+}

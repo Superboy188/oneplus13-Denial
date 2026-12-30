@@ -1,0 +1,165 @@
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -398,7 +398,11 @@
+ 	bool op13_otg_auto_source;
+ 	struct fwnode_handle *op13_connector;
+ 	struct notifier_block op13_usb_nb;
+-	struct delayed_work op13_otg_check_work;
++	bool op13_temp_seen;
++	bool op13_overtemp;
++	bool op13_soc_seen;
++	unsigned int op13_source_ma;
++	u32 op13_fcc, op13_rm;
+ 	bool op13_host_source;
+ 	bool op13_otg_fw_detached;
+ 	bool op13_otg_auto_notifications_ready;
+@@ -709,11 +713,27 @@
+ 		goto out;
+ 	}
+ 	/* Demand-driven only. Back off while the gauge is initializing. */
+-	b->op13_gauge_expires = jiffies + (b->op13_gauge_valid ? 3600 : 60) * HZ;
++	b->op13_gauge_expires = jiffies + (b->op13_gauge_valid ? 1 : 60) * HZ;
+ cached:
+ 	if (b->service_up && b->op13_gauge_valid) {
+-		val->intval = prop == POWER_SUPPLY_PROP_CYCLE_COUNT ?
+-			      b->op13_cycles : b->op13_soh;
++		switch (prop) {
++		case POWER_SUPPLY_PROP_CHARGE_FULL:
++		case POWER_SUPPLY_PROP_CHARGE_COUNTER:
++			/* OPlus non-parallel gauge topic sums 2S cell-equivalent
++			 * mAh. Never combine firmware properties 14/17 with DT.
++			 */
++			if (!b->op13_fcc || b->op13_fcc > 0x7fff ||
++			    b->op13_rm > b->op13_fcc)
++				goto out;
++			val->intval = (prop == POWER_SUPPLY_PROP_CHARGE_FULL ?
++				       b->op13_fcc : b->op13_rm) * 2 * 1000;
++			break;
++		case POWER_SUPPLY_PROP_CYCLE_COUNT:
++			val->intval = b->op13_cycles;
++			break;
++		default:
++			val->intval = b->op13_soh;
++		}
+ 		ret = 0;
+ 	}
+ out:
+@@ -721,6 +741,8 @@
+ 	mutex_unlock(&b->lock);
+ 	return ret;
+ }
++
++static void op13_otg_battery(struct qcom_battmgr *b, bool temperature, int value);
+ 
+ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
+ 					 enum power_supply_property psp,
+@@ -743,7 +765,9 @@
+ 		return battmgr->op13_gauge ? -ENODATA : -EAGAIN;
+ 
+ 	if (battmgr->op13_gauge) {
+-		if (psp == POWER_SUPPLY_PROP_CYCLE_COUNT ||
++		if (psp == POWER_SUPPLY_PROP_CHARGE_FULL ||
++		    psp == POWER_SUPPLY_PROP_CHARGE_COUNTER ||
++		    psp == POWER_SUPPLY_PROP_CYCLE_COUNT ||
+ 		    psp == POWER_SUPPLY_PROP_STATE_OF_HEALTH)
+ 			return op13_gauge_get(battmgr, psp, val);
+ 		if (psp == POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN)
+@@ -755,8 +779,12 @@
+ 		ret = qcom_battmgr_bat_sc8280xp_update(battmgr, psp);
+ 	else
+ 		ret = qcom_battmgr_bat_sm8350_update(battmgr, psp);
+-	if (ret < 0)
++	if (ret < 0) {
++		if (battmgr->op13_gauge && (psp == POWER_SUPPLY_PROP_CAPACITY ||
++					    psp == POWER_SUPPLY_PROP_TEMP))
++			op13_otg_battery(battmgr, psp == POWER_SUPPLY_PROP_TEMP, INT_MIN);
+ 		return ret;
++	}
+ 
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_STATUS:
+@@ -848,6 +876,8 @@
+ 		val->intval = battmgr->status.percent;
+ 		break;
+ 	case POWER_SUPPLY_PROP_TEMP:
++		if (battmgr->op13_gauge && !READ_ONCE(battmgr->op13_temp_seen))
++			return -ENODATA;
+ 		val->intval = battmgr->status.temperature;
+ 		break;
+ 	case POWER_SUPPLY_PROP_INTERNAL_RESISTANCE:
+@@ -1708,7 +1738,10 @@
+ 			battmgr->info.charge_type = le32_to_cpu(resp->intval.value);
+ 			break;
+ 		case BATT_CAPACITY:
+-			battmgr->status.percent = le32_to_cpu(resp->intval.value) / 100;
++			if (battmgr->op13_gauge)
++				op13_otg_battery(battmgr, false, le32_to_cpu(resp->intval.value));
++			else
++				battmgr->status.percent = le32_to_cpu(resp->intval.value) / 100;
+ 			break;
+ 		case BATT_SOH:
+ 			battmgr->status.soh_percent = le32_to_cpu(resp->intval.value);
+@@ -1727,7 +1760,10 @@
+ 			break;
+ 		case BATT_TEMP:
+ 			val = le32_to_cpu(resp->intval.value);
+-			battmgr->status.temperature = DIV_ROUND_CLOSEST(val, 10);
++			if (battmgr->op13_gauge)
++				op13_otg_battery(battmgr, true, val);
++			else
++				battmgr->status.temperature = DIV_ROUND_CLOSEST(val, 10);
+ 			break;
+ 		case BATT_TECHNOLOGY:
+ 			battmgr->info.technology = le32_to_cpu(resp->intval.value);
+@@ -1907,6 +1943,12 @@
+ 		if (battmgr->op13_gauge_pending) {
+ 			battmgr->op13_gauge_valid = op13_gauge_decode(data, len,
+ 				&battmgr->op13_cycles, &battmgr->op13_soh);
++			if (battmgr->op13_gauge_valid) {
++				const u8 *words = (const u8 *)data + 12;
++
++				battmgr->op13_rm = op13_otg_le32(words + 4 * 4);
++				battmgr->op13_fcc = op13_otg_le32(words + 6 * 4);
++			}
+ 			battmgr->op13_gauge_pending = false;
+ 			complete(&battmgr->op13_gauge_ack);
+ 		}
+@@ -2073,10 +2115,6 @@
+ 		struct qcom_battmgr, op13_otg_supply_restore_work);
+ 	struct op13_otg_supply_io io = op13_otg_supply_io(battmgr);
+ 
+-	if (battmgr->op13_connector) {
+-		op13_otg_watchdog(battmgr);
+-		return;
+-	}
+ 	mutex_lock(&battmgr->lock);
+ 	if (battmgr->op13_otg_supply_lease.state == OP13_OTG_SUPPLY_ACTIVE ||
+ 	    battmgr->op13_otg_supply_lease.state == OP13_OTG_SUPPLY_ARMED)
+@@ -2271,6 +2309,8 @@
+ 		    READ_ONCE(battmgr->op13_otg_pending))
+ 			WRITE_ONCE(battmgr->op13_otg_poisoned, true);
+ 		WRITE_ONCE(battmgr->op13_otg_auto_notifications_ready, false);
++		battmgr->op13_temp_seen = false;
++		battmgr->op13_soc_seen = false;
+ 		battmgr->op13_gauge_expires = 0;
+ 		battmgr->op13_gauge_valid = false;
+ 		if (battmgr->op13_gauge_pending) {
+@@ -2327,7 +2367,9 @@
+ 					 enum power_supply_property psp)
+ {
+ 	switch (psp) {
+-	/* The reported design capacity does not describe this dual-cell pack. */
++	/* Drop the firmware descriptor so power_supply_core uses
++	 * monitored-battery for the design charge, even before GLINK is up.
++	 */
+ 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+ 		return battmgr->op13_gauge;
+ 	/* Leave POWER_NOW out rather than report a value that is not one */
+@@ -2402,7 +2444,6 @@
+ 	    (oneplus13_otg_lease_enabled || oneplus13_otg_supply_lease))
+ 		return dev_err_probe(dev, -EINVAL, "Conflicting OnePlus 13 OTG owners\n");
+ 	INIT_WORK(&battmgr->op13_otg_auto_work, op13_otg_auto_worker);
+-	INIT_DELAYED_WORK(&battmgr->op13_otg_check_work, op13_otg_check);
+ 	mutex_init(&battmgr->lock);
+ 	init_completion(&battmgr->ack);
+ 	init_completion(&battmgr->op13_otg_ack);

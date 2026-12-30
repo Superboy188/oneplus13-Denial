@@ -166,7 +166,8 @@ def main():
     run(['make','-C',kernel,'ARCH=arm64','-j'+str(min(os.cpu_count() or 2,8)),'-k',
          'W=1','KCFLAGS=-Werror',*targets],timeout=600)
     phone_dts=HERE.parents[2]/'devices/oneplus13'
-    for path in phone_dts.glob('sm8750-oneplus-dodge*.dts'):
+    for path in (*phone_dts.glob('sm8750-oneplus-dodge*.dts'),
+                 *phone_dts.glob('sm8750-oneplus-dodge*.dtsi')):
         (kernel/'arch/arm64/boot/dts/qcom'/path.name).write_bytes(path.read_bytes())
     run(['make','-C',kernel,'ARCH=arm64','qcom/sm8750-oneplus-dodge.dtb'],timeout=120)
     spec=importlib.util.spec_from_file_location('camera_stock',HERE.parent/'stock.py')

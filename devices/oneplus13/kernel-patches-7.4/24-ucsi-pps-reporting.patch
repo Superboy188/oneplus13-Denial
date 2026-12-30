@@ -1,0 +1,196 @@
+--- a/drivers/usb/typec/ucsi/psy.c
++++ b/drivers/usb/typec/ucsi/psy.c
+@@ -75,13 +75,32 @@
+ 	return 0;
+ }
+ 
++static bool ucsi_psy_is_pps(u32 pdo)
++{
++	return pdo_type(pdo) == PDO_TYPE_APDO && pdo_apdo_type(pdo) == APDO_TYPE_PPS;
++}
++
++/* Partner capabilities arrive asynchronously, after the RDO. */
++static u32 ucsi_psy_selected_pdo(struct ucsi_connector *con)
++{
++	unsigned int pos = rdo_index(con->rdo);
++
++	if (!pos || con->num_pdos <= 0 || pos > con->num_pdos ||
++	    pos > ARRAY_SIZE(con->src_pdos))
++		return 0;
++
++	return con->src_pdos[pos - 1];
++}
++
+ static int ucsi_psy_get_online(struct ucsi_connector *con,
+ 			       union power_supply_propval *val)
+ {
+ 	val->intval = UCSI_PSY_OFFLINE;
+ 	if (UCSI_CONSTAT(con, CONNECTED) &&
+ 	    (UCSI_CONSTAT(con, PWR_DIR) == TYPEC_SINK))
+-		val->intval = UCSI_PSY_FIXED_ONLINE;
++		val->intval = UCSI_CONSTAT(con, PWR_OPMODE) == UCSI_CONSTAT_PWR_OPMODE_PD &&
++			      ucsi_psy_is_pps(ucsi_psy_selected_pdo(con)) ?
++			      UCSI_PSY_PROG_ONLINE : UCSI_PSY_FIXED_ONLINE;
+ 	return 0;
+ }
+ 
+@@ -92,8 +111,11 @@
+ 
+ 	switch (UCSI_CONSTAT(con, PWR_OPMODE)) {
+ 	case UCSI_CONSTAT_PWR_OPMODE_PD:
+-		pdo = con->src_pdos[0];
+-		val->intval = pdo_fixed_voltage(pdo) * 1000;
++		pdo = ucsi_psy_selected_pdo(con);
++		if (ucsi_psy_is_pps(pdo))
++			val->intval = pdo_pps_apdo_min_voltage(pdo) * 1000;
++		else
++			val->intval = con->num_pdos ? pdo_fixed_voltage(con->src_pdos[0]) * 1000 : 0;
+ 		break;
+ 	case UCSI_CONSTAT_PWR_OPMODE_TYPEC3_0:
+ 	case UCSI_CONSTAT_PWR_OPMODE_TYPEC1_5:
+@@ -116,6 +138,11 @@
+ 
+ 	switch (UCSI_CONSTAT(con, PWR_OPMODE)) {
+ 	case UCSI_CONSTAT_PWR_OPMODE_PD:
++		pdo = ucsi_psy_selected_pdo(con);
++		if (ucsi_psy_is_pps(pdo)) {
++			val->intval = pdo_pps_apdo_max_voltage(pdo) * 1000;
++			break;
++		}
+ 		for (int i = 0; i < con->num_pdos; i++) {
+ 			int pdo_voltage = 0;
+ 
+@@ -143,45 +170,50 @@
+ static int ucsi_psy_get_voltage_now(struct ucsi_connector *con,
+ 				    union power_supply_propval *val)
+ {
+-	int index;
+-	u32 pdo;
+-
+-	switch (UCSI_CONSTAT(con, PWR_OPMODE)) {
+-	case UCSI_CONSTAT_PWR_OPMODE_PD:
+-		index = rdo_index(con->rdo);
+-		if (index > 0) {
+-			pdo = con->src_pdos[index - 1];
++	u32 pdo;
++
++	switch (UCSI_CONSTAT(con, PWR_OPMODE)) {
++	case UCSI_CONSTAT_PWR_OPMODE_PD:
++		pdo = ucsi_psy_selected_pdo(con);
++		if (ucsi_psy_is_pps(pdo))
++			val->intval = ((con->rdo >> RDO_PROG_VOLT_SHIFT) & RDO_PROG_VOLT_MASK) *
++				      RDO_PROG_VOLT_MV_STEP * 1000;
++		else if (pdo_type(pdo) == PDO_TYPE_FIXED)
+ 			val->intval = pdo_fixed_voltage(pdo) * 1000;
+-		} else {
++		else
+ 			val->intval = 0;
++		break;
++	case UCSI_CONSTAT_PWR_OPMODE_TYPEC3_0:
++	case UCSI_CONSTAT_PWR_OPMODE_TYPEC1_5:
++	case UCSI_CONSTAT_PWR_OPMODE_BC:
++	case UCSI_CONSTAT_PWR_OPMODE_DEFAULT:
++		val->intval = UCSI_TYPEC_VSAFE5V * 1000;
++		break;
++	default:
++		val->intval = 0;
++		break;
++	}
++	return 0;
++}
++
++static int ucsi_psy_get_current_max(struct ucsi_connector *con,
++				    union power_supply_propval *val)
++{
++	u32 pdo;
++	int max_current = 0;
++
++	if (!UCSI_CONSTAT(con, CONNECTED)) {
++		val->intval = 0;
++		return 0;
++	}
++
++	switch (UCSI_CONSTAT(con, PWR_OPMODE)) {
++	case UCSI_CONSTAT_PWR_OPMODE_PD:
++		pdo = ucsi_psy_selected_pdo(con);
++		if (ucsi_psy_is_pps(pdo)) {
++			val->intval = pdo_pps_apdo_max_current(pdo) * 1000;
++			break;
+ 		}
+-		break;
+-	case UCSI_CONSTAT_PWR_OPMODE_TYPEC3_0:
+-	case UCSI_CONSTAT_PWR_OPMODE_TYPEC1_5:
+-	case UCSI_CONSTAT_PWR_OPMODE_BC:
+-	case UCSI_CONSTAT_PWR_OPMODE_DEFAULT:
+-		val->intval = UCSI_TYPEC_VSAFE5V * 1000;
+-		break;
+-	default:
+-		val->intval = 0;
+-		break;
+-	}
+-	return 0;
+-}
+-
+-static int ucsi_psy_get_current_max(struct ucsi_connector *con,
+-				    union power_supply_propval *val)
+-{
+-	u32 pdo;
+-	int max_current = 0;
+-
+-	if (!UCSI_CONSTAT(con, CONNECTED)) {
+-		val->intval = 0;
+-		return 0;
+-	}
+-
+-	switch (UCSI_CONSTAT(con, PWR_OPMODE)) {
+-	case UCSI_CONSTAT_PWR_OPMODE_PD:
+ 		for (int i = 0; i < con->num_pdos; i++) {
+ 			int pdo_current = 0;
+ 
+@@ -212,6 +244,8 @@
+ static int ucsi_psy_get_current_now(struct ucsi_connector *con,
+ 				    union power_supply_propval *val)
+ {
++	u32 pdo;
++
+ 	if (!UCSI_CONSTAT(con, CONNECTED)) {
+ 		val->intval = 0;
+ 		return 0;
+@@ -219,7 +253,14 @@
+ 
+ 	switch (UCSI_CONSTAT(con, PWR_OPMODE)) {
+ 	case UCSI_CONSTAT_PWR_OPMODE_PD:
+-		val->intval = rdo_op_current(con->rdo) * 1000;
++		pdo = ucsi_psy_selected_pdo(con);
++		if (ucsi_psy_is_pps(pdo))
++			val->intval = ((con->rdo >> RDO_PROG_CURR_SHIFT) & RDO_PROG_CURR_MASK) *
++				      RDO_PROG_CURR_MA_STEP * 1000;
++		else if (pdo && (pdo_type(pdo) == PDO_TYPE_FIXED || pdo_type(pdo) == PDO_TYPE_VAR))
++			val->intval = rdo_op_current(con->rdo) * 1000;
++		else
++			val->intval = 0;
+ 		break;
+ 	case UCSI_CONSTAT_PWR_OPMODE_TYPEC1_5:
+ 		val->intval = UCSI_TYPEC_1_5_CURRENT * 1000;
+@@ -243,7 +284,8 @@
+ 	val->intval = POWER_SUPPLY_USB_TYPE_C;
+ 	if (UCSI_CONSTAT(con, CONNECTED) &&
+ 	    UCSI_CONSTAT(con, PWR_OPMODE) == UCSI_CONSTAT_PWR_OPMODE_PD)
+-		val->intval = POWER_SUPPLY_USB_TYPE_PD;
++		val->intval = ucsi_psy_is_pps(ucsi_psy_selected_pdo(con)) ?
++			      POWER_SUPPLY_USB_TYPE_PD_PPS : POWER_SUPPLY_USB_TYPE_PD;
+ 
+ 	return 0;
+ }
+--- a/drivers/usb/typec/ucsi/ucsi.c
++++ b/drivers/usb/typec/ucsi/ucsi.c
+@@ -1310,6 +1310,9 @@
+ 
+ static void ucsi_unregister_partner(struct ucsi_connector *con)
+ {
++	con->num_pdos = 0;
++	con->rdo = 0;
++
+ 	if (!con->partner)
+ 		return;
+ 

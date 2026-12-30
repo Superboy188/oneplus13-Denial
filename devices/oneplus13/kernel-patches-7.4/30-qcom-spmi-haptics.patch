@@ -1,0 +1,672 @@
+--- a/drivers/input/misc/Kconfig
++++ b/drivers/input/misc/Kconfig
+@@ -12,6 +12,12 @@
+ 	  If unsure, say Y.
+ 
+ if INPUT_MISC
++
++config INPUT_QCOM_SPMI_HAPTICS
++	tristate "Qualcomm PMIH0108 direct-play haptics"
++	depends on MFD_SPMI_PMIC && OF && POWER_SUPPLY && NVMEM_SPMI_SDAM
++	help
++	  Bounded direct-play rumble for the PJZ110 LRA. No FIFO or SDAM writes.
+ 
+ config INPUT_DODGE_SLIDER
+ 	tristate "OnePlus 13 AK09970 alert slider"
+--- a/drivers/input/misc/Makefile
++++ b/drivers/input/misc/Makefile
+@@ -5,6 +5,7 @@
+ 
+ # Each configuration option enables a list of files.
+ 
++obj-$(CONFIG_INPUT_QCOM_SPMI_HAPTICS)	+= qcom-spmi-haptics.o
+ obj-$(CONFIG_INPUT_DODGE_SLIDER)	+= dodge-slider.o
+ obj-$(CONFIG_INPUT_88PM860X_ONKEY)	+= 88pm860x_onkey.o
+ obj-$(CONFIG_INPUT_88PM80X_ONKEY)	+= 88pm80x_onkey.o
+--- /dev/null
++++ b/drivers/input/misc/qcom-spmi-haptics.c
+@@ -0,0 +1,644 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* PMIH0108 HAP530_HV. Offline PJZ110 direct-drive profile. */
++#include <linux/delay.h>
++#include <linux/hrtimer.h>
++#include <linux/input.h>
++#include <linux/module.h>
++#include <linux/nvmem-consumer.h>
++#include <linux/of_platform.h>
++#include <linux/power_supply.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/workqueue.h>
++
++#define HAP_CFG			0xf000
++#define HAP_PTN			0xf100
++#define HAP_MAJOR		0x01
++#define HAP_FAULT		(HAP_CFG + 0x0c) /* SC bit 2, reject any fault */
++#define HAP_ENABLE		(HAP_CFG + 0x46)
++#define HAP_VMAX		(HAP_CFG + 0x48)
++#define HAP_WAVE		(HAP_CFG + 0x49)
++#define HAP_PLAY		(HAP_CFG + 0x4c)
++#define HAP_SWR_ACCESS		(HAP_CFG + 0x4e)
++#define HAP_BRAKE		(HAP_CFG + 0x50)
++#define HAP_TLRA_HI		(HAP_CFG + 0x5c)
++#define HAP_TLRA_LO		(HAP_CFG + 0x5d)
++#define HAP_AUTORES		(HAP_CFG + 0x63)
++#define HAP_AMPLITUDE		(HAP_PTN + 0x26)
++#define HAP_BRAKE_AMP		(HAP_PTN + 0x70)
++#define HAP_EN			BIT(7)
++#define HAP_BRAKE_EN		BIT(3)
++#define HAP_DIRECT_PLAY		1
++#define HAP_WF_SINE		1
++#define HAP_OL_BRAKE		0
++#define HAP_MAX_UV		2400000
++#define HAP_STEP_UV		50000
++#define HAP_PERIOD_US		7690
++#define HAP_MAX_MS		250
++#define HAP_CHECK_MS		10
++
++struct hap_chip {
++	struct regmap *map, *flash;
++	struct nvmem_device *sdam;
++	struct power_supply *battery;
++	unsigned int nominal;
++	int low_soc, cold_soc, cold;
++	u8 rnat, rcal, wind_hi, wind_lo, rset, brake0;
++	struct device *dev;
++	struct delayed_work work;
++	struct hrtimer watchdog;
++	spinlock_t lock;
++	struct mutex quiesce_lock;
++	unsigned int uv, duration;
++	u8 amplitude;
++	bool busy, cancel, open, suspended, dead;
++	/* Only the worker or synchronous teardown after cancellation touches these. */
++	bool owned, failed;
++};
++
++static int hap_validate(unsigned int cfg, unsigned int ptn, unsigned int uv,
++			unsigned int period)
++{
++	if (cfg != HAP_CFG || ptn != HAP_PTN || !uv || uv > HAP_MAX_UV ||
++	    uv % HAP_STEP_UV || period != HAP_PERIOD_US)
++		return -EINVAL;
++	return 0;
++}
++
++static int hap_expect(struct hap_chip *h, unsigned int reg, u8 mask, u8 expected)
++{
++	unsigned int val;
++	int ret;
++
++	ret = regmap_read(h->map, reg, &val);
++	if (ret)
++		return ret;
++	return (val & mask) == expected ? 0 : -EIO;
++}
++
++static int hap_guard(struct hap_chip *h)
++{
++	unsigned int val;
++	int ret;
++
++	/* PM8550 MODULE_EN covers torch and flash. Sampling cannot
++	 * serialize subsequent enables by other masters.
++	 */
++	ret = regmap_read(h->flash, 0xee46, &val);
++	if (ret || (val & BIT(7)))
++		return ret ?: -EBUSY;
++	ret = hap_expect(h, HAP_SWR_ACCESS, 0xff, 0);
++	if (ret)
++		return ret;
++	return hap_expect(h, HAP_FAULT, 0xff, 0);
++}
++
++static int hap_program(struct hap_chip *h, unsigned int reg, u8 mask, u8 val)
++{
++	int ret;
++
++	ret = regmap_update_bits(h->map, reg, mask, val);
++	if (ret)
++		return ret;
++	return hap_expect(h, reg, mask, val);
++}
++
++/* Manual HAP530 calibration restore. Never trigger PBS or write SDAM. */
++static int hap_read_cal(struct hap_chip *h)
++{
++	u8 done, r[2], wind[2], brake[2], nominal;
++
++	if (nvmem_device_read(h->sdam, 0x7e, 1, &done) != 1 ||
++	    nvmem_device_read(h->sdam, done & BIT(7) ? 0x78 : 0x61, 2, r) != 2 ||
++	    nvmem_device_read(h->sdam, done & BIT(7) ? 0x6e : 0x63, 2, wind) != 2 ||
++	    nvmem_device_read(h->sdam, 0x52, 2, brake) != 2 ||
++	    nvmem_device_read(h->sdam, 0x75, 1, &nominal) != 1)
++		return -EIO;
++	if (done == 0xff || r[0] == 0xff || r[1] == 0xff ||
++	    wind[0] == 0xff || (!(wind[0] & 0xf) && !wind[1]) ||
++	    !nominal || nominal == 0xff || brake[0] == 0xff)
++		return -EINVAL;
++	h->nominal = nominal * 250; /* milliohms */
++	h->rnat = r[0] & 0x3f;
++	h->rcal = r[1] & 0x3f;
++	h->wind_hi = wind[0] & 0xf;
++	h->wind_lo = wind[1];
++	h->rset = brake[0] & 1;
++	h->brake0 = brake[1];
++	return 0;
++}
++
++static int hap_restore_cal(struct hap_chip *h)
++{
++	int ret, err;
++
++	ret = hap_program(h, HAP_CFG + 0x54, 0x3f, h->rnat);
++	if (!ret)
++		ret = hap_program(h, HAP_CFG + 0x52, 0x3f, h->rcal);
++	if (!ret)
++		ret = hap_program(h, HAP_PTN + 0x30, 0x0f, h->wind_hi);
++	if (!ret)
++		ret = hap_program(h, HAP_PTN + 0x31, 0xff, h->wind_lo);
++	if (!ret)
++		ret = hap_program(h, HAP_BRAKE_AMP, 0xff, h->brake0);
++	if (!ret)
++		ret = hap_program(h, HAP_CFG + 0x53, 1, h->rset);
++	if (ret)
++		return ret;
++	/* Pulse CL_RECAL for 5 us and check AUTO_BRAKE_CAL_STS. */
++	ret = regmap_update_bits(h->map, HAP_CFG + 0x72, 3, 3);
++	udelay(5);
++	err = hap_program(h, HAP_CFG + 0x72, 3, 0);
++	if (ret || err)
++		return ret ?: err;
++	ret = hap_program(h, HAP_CFG + 0x71, 0xff, 0x80);
++	if (!ret)
++		ret = hap_program(h, HAP_CFG + 0x70, 0xff, 6);
++	if (!ret)
++		ret = hap_expect(h, HAP_CFG + 0x0a, BIT(2), BIT(2));
++	err = hap_program(h, HAP_CFG + 0x71, 0xff, 0);
++	ret = ret ?: err;
++	err = hap_program(h, HAP_CFG + 0x70, 0xff, 0);
++	return ret ?: err;
++}
++
++static int hap_battery_ok(struct hap_chip *h)
++{
++	union power_supply_propval soc, temp;
++
++	if (power_supply_get_property(h->battery, POWER_SUPPLY_PROP_CAPACITY, &soc) ||
++	    power_supply_get_property(h->battery, POWER_SUPPLY_PROP_TEMP, &temp) ||
++	    soc.intval < 0 || soc.intval > 100 || temp.intval < -400 || temp.intval > 540)
++		return -ENODATA;
++	/* Stock 6700 mV FIFO clamp cannot derate 2400 mV DIRECT_PLAY.
++	 * Withhold the effect in the low-battery region.
++	 */
++	if (soc.intval < (temp.intval < h->cold ? h->cold_soc : h->low_soc))
++		return -EAGAIN;
++	return 0;
++}
++
++static int hap_set_vmax(struct hap_chip *h)
++{
++	unsigned int ctl, status;
++	int ret, err, i;
++
++	/* HAP530 hardware owns hBoost. No f200 writes or fault clearing.
++	 * Allow VNDRV discharge before changing the headroom to 500 mV.
++	 */
++	for (i = 0; i < 10; i++) {
++		ret = regmap_read(h->map, HAP_CFG + 0x0b, &status);
++		if (ret)
++			return ret;
++		if (!(status & 3) || (status & 3) == 3)
++			break;
++		usleep_range(1000, 1100);
++	}
++	if (i == 10)
++		return -EBUSY;
++	usleep_range(500, 550);
++	ret = regmap_read(h->map, HAP_PTN + 0x4a, &ctl);
++	if (ret)
++		return ret;
++	ret = hap_program(h, HAP_CFG + 0x67, 0x7f, 10);
++	if (!ret)
++		ret = hap_program(h, HAP_CFG + 0x6f, BIT(2), BIT(2));
++	if (!ret)
++		ret = hap_program(h, HAP_PTN + 0x4a, BIT(7), 0);
++	if (!ret)
++		ret = hap_program(h, HAP_VMAX, 0xff, h->uv / HAP_STEP_UV);
++	err = hap_program(h, HAP_CFG + 0x6f, BIT(2), 0);
++	ret = ret ?: err;
++	err = hap_program(h, HAP_PTN + 0x4a, BIT(7), ctl & BIT(7));
++	return ret ?: err;
++}
++
++/* VI peak path during requested drive only. The separate 4500 mV
++ * minimum FIFO impedance test is outside the direct-play limit.
++ */
++static int hap_impedance(struct hap_chip *h)
++{
++	u8 vi[4];
++	unsigned int mv, ma, mohms;
++	int ret;
++
++	ret = regmap_bulk_read(h->map, HAP_CFG + 0xc8, vi, sizeof(vi));
++	if (ret)
++		return ret;
++	mv = (((vi[1] & 0x3f) << 8) | vi[0]) * 50 / 64;
++	ma = (((vi[3] & 0x1f) << 8) | vi[2]) * 1000 / 4096;
++	if (!ma || !mv)
++		return -ENODATA;
++	mohms = mv * 1000 / ma;
++	/* Plausibility gate for offline review, not a factory tolerance. */
++	return mohms * 2 < h->nominal || mohms > 2 * h->nominal ? -ERANGE : 0;
++}
++
++/* Even a failed PLAY write can have reached the PMIC. Always attempt all
++ * three independent stop writes. Never touch another owner's idle module.
++ */
++static int hap_stop(struct hap_chip *h, bool brake)
++{
++	int ret, err;
++	unsigned int i;
++
++	if (!h->owned)
++		return 0;
++	ret = regmap_write(h->map, HAP_PLAY,
++			   brake ? HAP_BRAKE_EN | HAP_DIRECT_PLAY : 0);
++	if (!ret && brake) {
++		/* The three non-zero open-loop brake samples each take one T_LRA. */
++		for (i = 0; i < 3; i++) {
++			usleep_range(HAP_PERIOD_US, HAP_PERIOD_US + 500);
++			ret = hap_guard(h);
++			if (ret)
++				break;
++		}
++	}
++	err = regmap_write(h->map, HAP_AMPLITUDE, 0);
++	ret = ret ?: err;
++	err = regmap_write(h->map, HAP_ENABLE, 0);
++	ret = ret ?: err;
++	err = hap_expect(h, HAP_ENABLE, HAP_EN, 0);
++	ret = ret ?: err;
++	err = hap_program(h, HAP_CFG + 0x67, 0x7f, 30);
++	ret = ret ?: err;
++	if (ret) {
++		WRITE_ONCE(h->failed, true);
++		/* No replay after an ambiguous bus transaction. */
++		regmap_write(h->map, HAP_PLAY, 0);
++		regmap_write(h->map, HAP_AMPLITUDE, 0);
++		regmap_write(h->map, HAP_ENABLE, 0);
++	}
++	h->owned = !!ret;
++	return ret;
++}
++
++static int hap_start(struct hap_chip *h, u8 amplitude)
++{
++	/* Overlay 5 open-loop brake samples, padded to the hardware length. */
++	static const u8 samples[8] = { 0xff, 0x3f, 0x1f };
++	const unsigned int ticks = HAP_PERIOD_US / 5;
++	unsigned int i;
++	int ret;
++
++	if (!amplitude || !h->nominal || h->failed || h->owned ||
++	    hap_validate(HAP_CFG, HAP_PTN, h->uv, HAP_PERIOD_US))
++		return -EINVAL;
++	ret = hap_guard(h);
++	if (!ret)
++		ret = hap_expect(h, HAP_PTN + 0x46, BIT(7), BIT(7));
++	if (!ret)
++		ret = hap_expect(h, HAP_PLAY, HAP_EN, 0);
++	if (ret)
++		return ret;
++
++	h->owned = true;
++	ret = hap_program(h, HAP_ENABLE, HAP_EN, 0);
++	if (!ret)
++		ret = hap_set_vmax(h);
++	if (!ret)
++		ret = hap_restore_cal(h);
++	if (!ret)
++		ret = hap_program(h, HAP_PTN + 0x68, 0xff, 0xff);
++	if (!ret)
++		ret = hap_program(h, HAP_PTN + 0x69, 0xff, 0xff);
++	if (!ret)
++		ret = hap_program(h, HAP_CFG + 0xc7, 0xd0, 0xc0);
++	if (!ret)
++		ret = hap_program(h, HAP_WAVE, 0x13, HAP_WF_SINE);
++	if (!ret)
++		ret = hap_program(h, HAP_TLRA_HI, 0x0f, ticks >> 8);
++	if (!ret)
++		ret = hap_program(h, HAP_TLRA_LO, 0xff, ticks & 0xff);
++	if (!ret)
++		ret = hap_program(h, HAP_BRAKE, 0xcf, HAP_OL_BRAKE | HAP_WF_SINE);
++	for (i = 0; !ret && i < ARRAY_SIZE(samples); i++)
++		ret = hap_program(h, HAP_BRAKE_AMP + i, 0xff, samples[i]);
++	if (!ret)
++		ret = hap_program(h, HAP_AUTORES, 0xff, HAP_EN | (14 << 2) | 2);
++	if (!ret)
++		ret = hap_program(h, HAP_AMPLITUDE, 0xff, amplitude);
++	if (!ret)
++		ret = hap_guard(h);
++	if (!ret)
++		ret = hap_program(h, HAP_ENABLE, HAP_EN, HAP_EN);
++	if (!ret)
++		ret = hap_guard(h);
++	if (!ret && READ_ONCE(h->cancel))
++		ret = -ECANCELED;
++	if (!ret)
++		ret = regmap_write(h->map, HAP_PLAY,
++				   HAP_EN | HAP_BRAKE_EN | HAP_DIRECT_PLAY);
++	if (!ret)
++		ret = hap_guard(h);
++	if (ret)
++		hap_stop(h, false);
++	return ret;
++}
++
++/* The input event lock and timer context both forbid sleeping SPMI I/O. */
++static void hap_cancel_locked(struct hap_chip *h)
++{
++	if (h->busy && !h->cancel) {
++		WRITE_ONCE(h->cancel, true);
++		mod_delayed_work(system_highpri_wq, &h->work, 0);
++	}
++}
++
++static enum hrtimer_restart hap_timeout(struct hrtimer *timer)
++{
++	struct hap_chip *h = container_of(timer, struct hap_chip, watchdog);
++	unsigned long flags;
++
++	spin_lock_irqsave(&h->lock, flags);
++	hap_cancel_locked(h);
++	spin_unlock_irqrestore(&h->lock, flags);
++	return HRTIMER_NORESTART;
++}
++
++static void hap_work(struct work_struct *work)
++{
++	struct hap_chip *h = container_of(to_delayed_work(work), struct hap_chip, work);
++	unsigned long flags;
++	int ret = 0;
++
++	spin_lock_irqsave(&h->lock, flags);
++	if (!h->busy) {
++		spin_unlock_irqrestore(&h->lock, flags);
++		return;
++	}
++	spin_unlock_irqrestore(&h->lock, flags);
++
++	if (h->owned) {
++		ret = hap_guard(h);
++		if (!ret && !READ_ONCE(h->cancel))
++			ret = hap_impedance(h);
++	} else if (!READ_ONCE(h->cancel)) {
++		/* Never block a running motor on a GLINK round trip. */
++		ret = hap_battery_ok(h);
++		if (ret || READ_ONCE(h->cancel))
++			goto finish;
++		hrtimer_start(&h->watchdog, ms_to_ktime(h->duration), HRTIMER_MODE_REL);
++		ret = hap_start(h, h->amplitude);
++	}
++
++	spin_lock_irqsave(&h->lock, flags);
++	if (!ret && !h->cancel) {
++		mod_delayed_work(system_highpri_wq, &h->work, msecs_to_jiffies(HAP_CHECK_MS));
++		spin_unlock_irqrestore(&h->lock, flags);
++		return;
++	}
++	spin_unlock_irqrestore(&h->lock, flags);
++finish:
++	hrtimer_cancel(&h->watchdog);
++	if (hap_stop(h, !ret))
++		ret = -EIO;
++	if (ret && ret != -ECANCELED)
++		dev_err_ratelimited(h->dev, "direct play blocked or stopped: %d\n", ret);
++	spin_lock_irqsave(&h->lock, flags);
++	h->busy = false;
++	spin_unlock_irqrestore(&h->lock, flags);
++}
++
++static int hap_upload(struct input_dev *input, struct ff_effect *effect,
++		      struct ff_effect *old)
++{
++	if (effect->type != FF_RUMBLE || effect->replay.delay || !effect->replay.length)
++		return -EINVAL;
++	return 0;
++}
++
++static int hap_playback(struct input_dev *input, int id, int value)
++{
++	struct hap_chip *h = input_get_drvdata(input);
++	struct ff_effect *effect = &input->ff->effects[id];
++	struct ff_rumble_effect *r = &effect->u.rumble;
++	unsigned int magnitude = max(r->strong_magnitude, r->weak_magnitude);
++	unsigned long flags;
++	int ret = 0;
++
++	spin_lock_irqsave(&h->lock, flags);
++	if (value <= 0 || !magnitude) {
++		hap_cancel_locked(h);
++	} else if (READ_ONCE(h->failed)) {
++		ret = -EIO;
++	} else if (!h->open || h->suspended || h->dead || h->busy) {
++		ret = -EBUSY;
++	} else {
++		/* Never extend an existing deadline or repeat an effect. */
++		h->duration = min_t(unsigned int, effect->replay.length, HAP_MAX_MS);
++		h->amplitude = DIV_ROUND_UP(magnitude * 255, 65535);
++		WRITE_ONCE(h->cancel, false);
++		h->busy = true;
++		mod_delayed_work(system_highpri_wq, &h->work, 0);
++	}
++	spin_unlock_irqrestore(&h->lock, flags);
++	return ret;
++}
++
++static int hap_open(struct input_dev *input)
++{
++	struct hap_chip *h = input_get_drvdata(input);
++
++	scoped_guard(spinlock_irqsave, &h->lock)
++		h->open = true;
++	return 0;
++}
++
++static int hap_quiesce(struct hap_chip *h, bool *gate, bool state)
++{
++	unsigned long flags;
++	int ret;
++
++	mutex_lock(&h->quiesce_lock);
++	spin_lock_irqsave(&h->lock, flags);
++	*gate = state;
++	WRITE_ONCE(h->cancel, true);
++	spin_unlock_irqrestore(&h->lock, flags);
++	/* cancel is already set, so neither timer nor FF can requeue work. */
++	cancel_delayed_work_sync(&h->work);
++	hrtimer_cancel(&h->watchdog);
++	spin_lock_irqsave(&h->lock, flags);
++	h->busy = false;
++	spin_unlock_irqrestore(&h->lock, flags);
++	ret = hap_stop(h, false);
++	if (ret)
++		dev_err(h->dev, "cannot verify motor shutdown: %d\n", ret);
++	mutex_unlock(&h->quiesce_lock);
++	return ret;
++}
++
++static void hap_close(struct input_dev *input)
++{
++	struct hap_chip *h = input_get_drvdata(input);
++
++	hap_quiesce(h, &h->open, false);
++}
++
++static int hap_suspend(struct device *dev)
++{
++	struct hap_chip *h = dev_get_drvdata(dev);
++
++	return hap_quiesce(h, &h->suspended, true);
++}
++
++static int hap_resume(struct device *dev)
++{
++	struct hap_chip *h = dev_get_drvdata(dev);
++
++	scoped_guard(spinlock_irqsave, &h->lock)
++		h->suspended = false;
++	return 0;
++}
++static DEFINE_SIMPLE_DEV_PM_OPS(hap_pm, hap_suspend, hap_resume);
++
++static void hap_shutdown(struct platform_device *pdev)
++{
++	struct hap_chip *h = platform_get_drvdata(pdev);
++
++	hap_quiesce(h, &h->dead, true);
++}
++
++/* ABL replaces the root compatible on this handset. Do not match Sun alone. */
++static bool hap_is_dodge(void)
++{
++	const char *model;
++
++	if (of_machine_is_compatible("oneplus,dodge"))
++		return of_machine_is_compatible("qcom,sm8750");
++	return of_machine_is_compatible("qcom,sun") &&
++	       !of_property_read_string(of_root, "model", &model) &&
++	       !strcmp(model, "Qualcomm Technologies, Inc. Sun MTP,dodge");
++}
++
++static void hap_put_flash(void *data)
++{
++	put_device(data);
++}
++
++static int hap_resources(struct hap_chip *h)
++{
++	struct device *dev = h->dev;
++	struct device_node *np;
++	struct platform_device *flash;
++	u32 base, low, cold_soc, cold;
++	int ret;
++
++	if (device_property_read_u32(dev, "qcom,vbat-low-soc", &low) ||
++	    device_property_read_u32(dev, "qcom,vbat-low-soc-cold", &cold_soc) ||
++	    device_property_read_u32(dev, "qcom,vbat-low-temp", &cold) ||
++	    !low || low > cold_soc || cold_soc > 100 || (s32)cold < -400 || (s32)cold > 540)
++		return -EINVAL;
++	h->low_soc = low;
++	h->cold_soc = cold_soc;
++	h->cold = (s32)cold;
++	np = of_parse_phandle(dev->of_node, "qcom,flash-controller", 0);
++	if (!np)
++		return -EINVAL;
++	flash = of_find_device_by_node(np);
++	of_node_put(np);
++	if (!flash)
++		return -EPROBE_DEFER;
++	ret = devm_add_action_or_reset(dev, hap_put_flash, &flash->dev);
++	if (ret)
++		return ret;
++	if (!of_device_is_compatible(flash->dev.of_node, "qcom,pm8550-flash-led") ||
++	    device_property_read_u32(&flash->dev, "reg", &base) || base != 0xee00)
++		return -EINVAL;
++	h->flash = dev_get_regmap(flash->dev.parent, NULL);
++	if (!h->flash)
++		return -EPROBE_DEFER;
++	h->battery = devm_power_supply_get_by_reference(dev, "power-supplies");
++	if (IS_ERR_OR_NULL(h->battery))
++		return h->battery ? PTR_ERR(h->battery) : -EPROBE_DEFER;
++	if (h->battery->desc->type != POWER_SUPPLY_TYPE_BATTERY)
++		return -ENODEV;
++	h->sdam = devm_nvmem_device_get(dev, "hap_cfg_sdam");
++	if (IS_ERR(h->sdam))
++		return PTR_ERR(h->sdam);
++	return hap_read_cal(h);
++}
++
++static int hap_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct input_dev *input;
++	struct hap_chip *h;
++	u32 reg[2], period, uv;
++	int ret;
++
++	if (!hap_is_dodge() ||
++	    !of_device_is_compatible(dev->parent->of_node, "qcom,pmih0108") ||
++	    of_property_count_u32_elems(dev->of_node, "reg") != 2 ||
++	    of_property_read_u32_array(dev->of_node, "reg", reg, 2) ||
++	    of_property_match_string(dev->of_node, "reg-names", "cfg") != 0 ||
++	    of_property_match_string(dev->of_node, "reg-names", "ptn") != 1 ||
++	    device_property_read_u32(dev, "qcom,vmax-microvolt", &uv) ||
++	    device_property_read_u32(dev, "qcom,lra-period-us", &period) ||
++	    hap_validate(reg[0], reg[1], uv, period))
++		return -EINVAL;
++
++	h = devm_kzalloc(dev, sizeof(*h), GFP_KERNEL);
++	if (!h)
++		return -ENOMEM;
++	h->map = dev_get_regmap(dev->parent, NULL);
++	if (!h->map)
++		return -ENODEV;
++	/* Probe never writes. HAP530_HV requires both major revisions to be 5. */
++	ret = hap_expect(h, HAP_CFG + HAP_MAJOR, 0xff, 5);
++	if (!ret)
++		ret = hap_expect(h, HAP_PTN + HAP_MAJOR, 0xff, 5);
++	if (ret)
++		return dev_err_probe(dev, ret, "unsupported haptics revision\n");
++
++	h->dev = dev;
++	ret = hap_expect(h, HAP_CFG + 0x0d, BIT(1), BIT(1));
++	if (!ret)
++		ret = hap_resources(h);
++	if (ret)
++		return dev_err_probe(dev, ret, "haptics protection unavailable\n");
++	h->uv = uv;
++	spin_lock_init(&h->lock);
++	mutex_init(&h->quiesce_lock);
++	INIT_DELAYED_WORK(&h->work, hap_work);
++	hrtimer_setup(&h->watchdog, hap_timeout, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
++	platform_set_drvdata(pdev, h);
++	input = devm_input_allocate_device(dev);
++	if (!input)
++		return -ENOMEM;
++	input_set_drvdata(input, h);
++	input->name = "PMIH0108 haptics";
++	input->id.bustype = BUS_HOST;
++	input->open = hap_open;
++	input->close = hap_close;
++	input_set_capability(input, EV_FF, FF_RUMBLE);
++	ret = input_ff_create(input, 1);
++	if (ret)
++		return ret;
++	input->ff->upload = hap_upload;
++	input->ff->playback = hap_playback;
++	return input_register_device(input);
++}
++
++static const struct of_device_id hap_match[] = {
++	{ .compatible = "qcom,pmih0108-haptics" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, hap_match);
++
++static struct platform_driver hap_driver = {
++	.probe = hap_probe,
++	.remove = hap_shutdown,
++	.shutdown = hap_shutdown,
++	.driver = {
++		.name = "qcom-spmi-haptics",
++		.of_match_table = hap_match,
++		.pm = pm_sleep_ptr(&hap_pm),
++	},
++};
++module_platform_driver(hap_driver);
++
++MODULE_DESCRIPTION("PMIH0108 bounded direct-play rumble");
++MODULE_LICENSE("GPL");

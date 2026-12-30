@@ -12,7 +12,7 @@ from stock import Fdt, cells
 ZAP = b'qcom/sm8750/oneplus/dodge/gen80000_zap.mbn\0'
 
 
-def inspect(blob):
+def inspect(blob, *, upstream74=False, combined=False):
     tree = Fdt(blob)
 
     def enabled(path):
@@ -37,13 +37,16 @@ def inspect(blob):
     gpu = find(b'qcom,adreno-44050001')
     gmu = find(b'qcom,adreno-gmu-830.1')
     smmu = find(b'qcom,adreno-smmu')
-    if not gpu.endswith('/gpu@3d00000') or not gmu.endswith('/gmu@3d37000') or not smmu.endswith('/iommu@3da0000'):
+    # Upstream v7.4 maps the GMU aperture separately and derives mmio_offset
+    # from the GPU base. Never mix the register extent and address of each tree.
+    gmu_addr, gmu_size = (0x3d6c000, 0x32000) if upstream74 else (0x3d37000, 0x68000)
+    if not gpu.endswith('/gpu@3d00000') or not gmu.endswith(f'/gmu@{gmu_addr:x}') or not smmu.endswith('/iommu@3da0000'):
         raise ValueError('Wrong GPU/GMU/SMMU instance')
     if ref(gpu, 'qcom,gmu') != gmu:
         raise ValueError('Wrong GMU reference')
     if cells(tree.nodes[gpu]['reg']) != [0, 0x3d00000, 0, 0x6d000, 0, 0x3d9e000, 0, 0x2000]:
         raise ValueError('Wrong GPU register regions')
-    if cells(tree.nodes[gmu]['reg']) != [0, 0x3d37000, 0, 0x68000]:
+    if cells(tree.nodes[gmu]['reg']) != [0, gmu_addr, 0, gmu_size]:
         raise ValueError('Wrong GMU register region')
     sid = cells(tree.nodes[smmu]['phandle'])[0]
     if (cells(tree.nodes[gpu].get('iommus', b'')) != [sid, 0, 0, sid, 1, 0]
@@ -64,7 +67,7 @@ def inspect(blob):
             or 'no-map' not in tree.nodes[memory]):
         raise ValueError('Stock GPU microcode reservation changed')
     for path, props in tree.nodes.items():
-        if enabled(path) and any(c in props.get('compatible', b'').split(b'\0') for c in
+        if not combined and enabled(path) and any(c in props.get('compatible', b'').split(b'\0') for c in
                 [b'qcom,sm8750-mdss', b'oneplus,dodge-aa569', b'oneplus,dodge-s3910-lbp',
                  b'qcom,wcn7860-pmu', b'pci17cb,110e', b'qcom,wcn7860-bt', b'qcom,pcie-sm8750']):
             raise ValueError('GPU candidate must remain isolated')
@@ -75,14 +78,14 @@ def inspect(blob):
     return {'scope': 'COMPILED_GPU_GRAPH_ONLY', 'hardware_tested': False,
             'dtb_sha256': hashlib.sha256(blob).hexdigest(), 'chip_id': '0x44050001',
             'gpu_gmu_smmu_graph_checked': True, 'stock_microcode_reservation_checked': True,
-            'speed_bin_and_platform_opps_retained': True, 'display_touch_radio_absent': True,
+            'speed_bin_and_platform_opps_retained': True, 'display_touch_radio_absent': not combined,
             'phone_specific_zap_path': ZAP[:-1].decode(), 'contains_firmware': False,
             'owner_firmware_matched': False, 'physical_renderer_verified': False,
             'platform_clock_power_opp_electrically_verified': False,
             'headless_requires_explicit_msm_separate_gpu_kms': True}
 
 
-def negative_controls(blob):
+def negative_controls(blob, *, upstream74=False):
     t = Fdt(blob)
     gpu = next(p for p, v in t.nodes.items() if b'qcom,adreno-44050001\0' in v.get('compatible', b''))
     mdss = next(p for p, v in t.nodes.items() if b'qcom,sm8750-mdss\0' in v.get('compatible', b''))
@@ -91,11 +94,14 @@ def negative_controls(blob):
                 (gpu+'/zap-shader', 'firmware-name', b'qcom/sm8750/erhai/gen80000_zap.mbn\0'),
                 (gpu, 'iommus', b''), (mdss, 'status', b'okay\0'),
                 (memory, 'reg', struct.pack('>4I', 0, 0x9b09b000, 0, 0x2000))]
+    if upstream74:
+        gmu = t.phandles[cells(t.nodes[gpu]['qcom,gmu'])[0]]
+        controls.append((gmu, 'reg', struct.pack('>4I', 0, 0x3d37000, 0, 0x68000)))
     for path, prop, value in controls:
         tree = Fdt(blob)
         tree.nodes[path][prop] = value
         try:
-            inspect(tree.to_blob())
+            inspect(tree.to_blob(), upstream74=upstream74)
         except ValueError:
             continue
         raise ValueError('GPU negative control accepted: '+prop)
@@ -108,21 +114,29 @@ def main():
     p.add_argument('--config', type=Path, required=True)
     p.add_argument('--kernel-source', type=Path, required=True)
     p.add_argument('--output', type=Path, required=True)
+    p.add_argument('--upstream-7-4', action='store_true', dest='upstream74')
     a = p.parse_args()
     blob = a.dtb.read_bytes()
-    report = inspect(blob)
+    report = inspect(blob, upstream74=a.upstream74)
     config = set(a.config.read_text().splitlines())
     if 'CONFIG_DRM_MSM=m' not in config or 'CONFIG_SM_GPUCC_8750=y' not in config:
         raise ValueError('Expected modular render driver and platform GPU clock')
-    catalog = (a.kernel_source/'drivers/gpu/drm/msm/adreno/a6xx_catalog.c').read_text()
+    adreno = a.kernel_source/'drivers/gpu/drm/msm/adreno'
+    catalog = (adreno/('a8xx_catalog.c' if a.upstream74 else 'a6xx_catalog.c')).read_text()
     entry = catalog.split('static const struct adreno_info a8xx_gpus[] = {', 1)[1].split('.funcs', 1)[0]
     if ('ADRENO_CHIP_IDS(0x44050001)' not in entry or any(name not in entry for name in
             ['gen80000_sqe.fw', 'gen80000_gmu.bin', 'gen80000_aqe.fw'])):
         raise ValueError('Driver catalog does not match the phone')
     drv = (a.kernel_source/'drivers/gpu/drm/msm/msm_drv.c').read_text()
-    if not re.search(r'bool msm_gpu_no_components\(void\)\s*\{\s*return separate_gpu_kms;\s*\}', drv):
+    if a.upstream74:
+        gmu_source = (adreno/'a6xx_gmu.c').read_text()
+        if ('gmu->mmio_offset = (u32)(start - res->start);' not in gmu_source or
+                not re.search(r'bool msm_separate_gpu_kms_components\(void\)\s*\{[^}]*'
+                              r'switch \(separate_gpu_kms\)[^}]*case 1:\s*return true;', drv)):
+            raise ValueError('Re-review GMU mapping and explicit headless GPU binding')
+    elif not re.search(r'bool msm_gpu_no_components\(void\)\s*\{\s*return separate_gpu_kms;\s*\}', drv):
         raise ValueError('Re-review headless GPU binding for this source')
-    report.update(negative_controls_rejected=negative_controls(blob), render_driver_modular=True,
+    report.update(negative_controls_rejected=negative_controls(blob, upstream74=a.upstream74), render_driver_modular=True,
                   catalog_sha256=hashlib.sha256(catalog.encode()).hexdigest(),
                   msm_driver_sha256=hashlib.sha256(drv.encode()).hexdigest())
     a.output.parent.mkdir(parents=True, exist_ok=True)

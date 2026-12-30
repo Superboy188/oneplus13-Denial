@@ -1,0 +1,95 @@
+Subject: [RFC] avcodec/v4l2_m2m_dec: wait for initial in-band dimensions before capture
+
+Experimental on FFmpeg 9.1. Test under an external timeout. No dynamic resolution change fix.
+
+--- a/libavcodec/v4l2_context.h
++++ b/libavcodec/v4l2_context.h
+@@ -86,6 +86,7 @@
+      * Whether the stream has been started (VIDIOC_STREAMON has been sent).
+      */
+     int streamon;
++    int awaiting_source;
+ 
+     /**
+      *  Either no more buffers available or an unrecoverable error was notified
+--- a/libavcodec/v4l2_m2m_dec.c
++++ b/libavcodec/v4l2_m2m_dec.c
+@@ -23,6 +23,7 @@
+ 
+ #include <linux/videodev2.h>
+ #include <sys/ioctl.h>
++#include <poll.h>
+ #include "libavutil/pixfmt.h"
+ #include "libavutil/pixdesc.h"
+ #include "libavutil/opt.h"
+@@ -54,6 +55,26 @@
+     if (capture->streamon)
+         return 0;
+ 
++    /* Initialization of a stateful decoder with in-band dimensions. */
++    if (capture->awaiting_source) {
++        struct pollfd pfd = { .fd = s->fd, .events = POLLPRI | POLLOUT };
++        struct v4l2_event event = { 0 };
++
++        do {
++            ret = poll(&pfd, 1, -1);
++        } while (ret < 0 && errno == EINTR);
++        if (ret < 0)
++            return AVERROR(errno);
++        if (!(pfd.revents & POLLPRI))
++            return (pfd.revents & POLLOUT) ? AVERROR(EAGAIN) : AVERROR(EIO);
++        if (ioctl(s->fd, VIDIOC_DQEVENT, &event) < 0)
++            return AVERROR(errno);
++        if (event.type != V4L2_EVENT_SOURCE_CHANGE ||
++            !(event.u.src_change.changes & V4L2_EVENT_SRC_CH_RESOLUTION))
++            return AVERROR_INVALIDDATA;
++        capture->awaiting_source = 0;
++    }
++
+     /* 2. get the capture format */
+     capture->format.type = capture->type;
+     ret = ioctl(s->fd, VIDIOC_G_FMT, &capture->format);
+@@ -114,7 +135,11 @@
+     memset(&sub, 0, sizeof(sub));
+     sub.type = V4L2_EVENT_SOURCE_CHANGE;
+     ret = ioctl(s->fd, VIDIOC_SUBSCRIBE_EVENT, &sub);
+-    if ( ret < 0) {
++    if (ret == 0) {
++        /* Only wait for codecs whose bitstreams carry dimensions. */
++        s->capture.awaiting_source = output->av_codec_id == AV_CODEC_ID_H264 ||
++                                     output->av_codec_id == AV_CODEC_ID_HEVC;
++    } else {
+         if (output->height == 0 || output->width == 0) {
+             av_log(s->avctx, AV_LOG_ERROR,
+                 "the v4l2 driver does not support VIDIOC_SUBSCRIBE_EVENT\n"
+@@ -144,9 +169,12 @@
+         ret = ff_decode_get_packet(avctx, &s->buf_pkt);
+         if (ret < 0) {
+             if (ret == AVERROR(EAGAIN))
+-                return ff_v4l2_context_dequeue_frame(capture, frame, 0);
+-            else if (ret != AVERROR_EOF)
++                return capture->awaiting_source ? ret :
++                       ff_v4l2_context_dequeue_frame(capture, frame, 0);
++            if (ret != AVERROR_EOF)
+                 return ret;
++            if (capture->awaiting_source)
++                return output->streamon ? AVERROR_INVALIDDATA : AVERROR_EOF;
+         }
+     }
+ 
+@@ -163,12 +191,10 @@
+ 
+     if (!s->draining) {
+         ret = v4l2_try_start(avctx);
+-        if (ret) {
+-            /* can't recover */
+-            if (ret != AVERROR(ENOMEM))
+-                ret = 0;
++        if (ret == AVERROR(EAGAIN))
++            return ret;
++        if (ret < 0)
+             goto fail;
+-        }
+     }
+ 
+ dequeue:

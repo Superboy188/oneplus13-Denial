@@ -1,0 +1,71 @@
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -66,6 +66,15 @@
+ #define BATTMGR_REQUEST_NOTIFICATION	0x4
+ 
+ #define BATTMGR_NOTIFICATION		0x7
++/* OnePlus ADSP USB indications, scoped to the Dodge firmware below. */
++#define OP13_TYPEC_STATE_CHANGE		0x55
++#define OP13_PLUGIN_IRQ			0x57
++#define OP13_APSD_DONE			0x58
++#define OP13_PD_SOURCECAP_DONE		0x79
++#define OP13_POWER_ROLE_STATUS		0x7d
++#define OP13_PD_HARD_RESET		0x7f
++#define OP13_PD_PPS_CHECK_COMPLETED	0x91
++
+ #define NOTIF_BAT_PROPERTY		0x30
+ #define NOTIF_USB_PROPERTY		0x32
+ #define NOTIF_WLS_PROPERTY		0x34
+@@ -1422,6 +1431,25 @@
+ 
+ 	notification = le32_to_cpu(msg->notification);
+ 	notification &= 0xff;
++	if (battmgr->op13_gauge) {
++		switch (notification) {
++		case OP13_TYPEC_STATE_CHANGE:
++		case OP13_PLUGIN_IRQ:
++		case OP13_APSD_DONE:
++		case OP13_PD_SOURCECAP_DONE:
++		case OP13_POWER_ROLE_STATUS:
++		case OP13_PD_HARD_RESET:
++		case OP13_PD_PPS_CHECK_COMPLETED:
++			/* Leave negotiation to the PMIC. The supply core queues
++			 * the property reads outside this GLINK callback.
++			 */
++			if (READ_ONCE(battmgr->service_up) &&
++			    !READ_ONCE(battmgr->op13_otg_stopping))
++				power_supply_changed(battmgr->usb_psy);
++			return;
++		}
++	}
++
+ 	switch (notification) {
+ 	case NOTIF_BAT_INFO:
+ 		battmgr->info.valid = false;
+@@ -2469,8 +2497,26 @@
+ };
+ MODULE_DEVICE_TABLE(auxiliary, qcom_battmgr_id_table);
+ 
++static int op13_battmgr_resume(struct device *dev)
++{
++	struct qcom_battmgr *b = dev_get_drvdata(dev);
++
++	/* Service recovery publishes fresh data in the enable worker. */
++	if (b->op13_gauge && READ_ONCE(b->service_up) &&
++	    READ_ONCE(b->op13_otg_auto_notifications_ready) &&
++	    !READ_ONCE(b->op13_otg_stopping)) {
++		power_supply_changed(b->bat_psy);
++		power_supply_changed(b->usb_psy);
++		power_supply_changed(b->wls_psy);
++	}
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(qcom_battmgr_pm_ops, NULL, op13_battmgr_resume);
++
+ static struct auxiliary_driver qcom_battmgr_driver = {
+ 	.name = "pmic_glink_power_supply",
++	.driver.pm = pm_sleep_ptr(&qcom_battmgr_pm_ops),
+ 	.probe = qcom_battmgr_probe,
+ 	.id_table = qcom_battmgr_id_table,
+ };

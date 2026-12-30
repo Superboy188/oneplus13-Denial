@@ -1,0 +1,29 @@
+--- a/sound/soc/qcom/sc8280xp.c
++++ b/sound/soc/qcom/sc8280xp.c
+@@ -742,6 +742,18 @@
+ 	.codec_dai_fmt = SND_SOC_DAIFMT_BC_FC |
+ 			 SND_SOC_DAIFMT_NB_NF |
+ 			 SND_SOC_DAIFMT_I2S,
++};
++
++/* Dodge uses the secondary MI2S bit clock for its two external amps. */
++static const struct qcom_snd_soc_common dodge_priv_data = {
++	.driver_name = "sm8750",
++	.dapm_widgets = sc8280xp_dapm_widgets,
++	.num_dapm_widgets = ARRAY_SIZE(sc8280xp_dapm_widgets),
++	SC8280XP_DAI_DATA({
++			.id = SECONDARY_MI2S_RX,
++			.mi2s_bclk_enable = true,
++		}
++	),
+ };
+ 
+ static const struct qcom_snd_soc_common sm8750_priv_data = {
+@@ -771,6 +783,7 @@
+ 	{ .compatible = "qcom,sm8475-sndcard", .data = &sm8475_priv_data },
+ 	{ .compatible = "qcom,sm8550-sndcard", .data = &sm8550_priv_data },
+ 	{ .compatible = "qcom,sm8650-sndcard", .data = &sm8650_priv_data },
++	{ .compatible = "oneplus,dodge-sndcard", .data = &dodge_priv_data },
+ 	{ .compatible = "qcom,sm8750-sndcard", .data = &sm8750_priv_data },
+ 	{}
+ };

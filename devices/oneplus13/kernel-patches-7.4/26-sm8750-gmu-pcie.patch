@@ -1,0 +1,112 @@
+--- a/arch/arm64/boot/dts/qcom/sm8750.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8750.dtsi
+@@ -5740,7 +5740,7 @@
+ 			#size-cells = <2>;
+ 			ranges = <0x01000000 0x0 0x00000000 0x0 0x40200000 0x0 0x100000>,
+ 				 <0x02000000 0x0 0x40300000 0x0 0x40300000 0x0 0x23d00000>,
+-				 <0x03000000 0x4 0x00000000 0x4 0x00000000 0x3 0x00000000>;
++				 <0x43000000 0x4 0x00000000 0x4 0x00000000 0x3 0x00000000>;
+ 			bus-range = <0x00 0xff>;
+ 
+ 			dma-coherent;
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+@@ -2178,6 +2178,34 @@
+ 	pm_runtime_put(&gpu->pdev->dev);
+ }
+ 
++/*
++ * The GPU probes the GMU synchronously and owns its lifetime. There is no
++ * independent OF probe. Bind only after all GMU resources are acquired, so
++ * the driver core can synchronize the GMU's suppliers at the normal time.
++ */
++struct platform_driver a6xx_gmu_driver = {
++	.driver = {
++		.name = "adreno-gmu",
++		.suppress_bind_attrs = true,
++	},
++};
++
++static int a6xx_gmu_bind(struct device *dev)
++{
++	int ret;
++
++	guard(device)(dev);
++	if (dev->driver)
++		return -EBUSY;
++
++	dev->driver = &a6xx_gmu_driver.driver;
++	ret = device_bind_driver(dev);
++	if (ret)
++		dev->driver = NULL;
++
++	return ret;
++}
++
+ void a6xx_gmu_remove(struct a6xx_gpu *a6xx_gpu)
+ {
+ 	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
+@@ -2223,6 +2251,9 @@
+ 		free_irq(gmu->gmu_irq, gmu);
+ 		free_irq(gmu->hfi_irq, gmu);
+ 	}
++
++	if (gmu->dev->driver == &a6xx_gmu_driver.driver)
++		device_release_driver(gmu->dev);
+ 
+ 	/* Drop reference taken in of_find_device_by_node */
+ 	put_device(gmu->dev);
+@@ -2553,6 +2584,13 @@
+ 	a6xx_gmu_rpmh_init(gmu);
+ 
+ 	gmu->initialized = true;
++	if (of_device_is_compatible(node, "qcom,adreno-gmu-830.1")) {
++		ret = a6xx_gmu_bind(gmu->dev);
++		if (ret) {
++			a6xx_gmu_remove(a6xx_gpu);
++			return ret;
++		}
++	}
+ 
+ 	return 0;
+ 
+--- a/drivers/gpu/drm/msm/adreno/adreno_device.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_device.c
+@@ -418,12 +418,17 @@
+ 	},
+ };
+ 
++static struct platform_driver * const adreno_drivers[] = {
++	&a6xx_gmu_driver,
++	&adreno_driver,
++};
++
+ void __init adreno_register(void)
+ {
+ 	if (skip_gpu)
+ 		return;
+ 
+-	platform_driver_register(&adreno_driver);
++	platform_register_drivers(adreno_drivers, ARRAY_SIZE(adreno_drivers));
+ }
+ 
+ void __exit adreno_unregister(void)
+@@ -431,5 +436,5 @@
+ 	if (skip_gpu)
+ 		return;
+ 
+-	platform_driver_unregister(&adreno_driver);
+-}
++	platform_unregister_drivers(adreno_drivers, ARRAY_SIZE(adreno_drivers));
++}
+--- a/drivers/gpu/drm/msm/adreno/adreno_gpu.h
++++ b/drivers/gpu/drm/msm/adreno/adreno_gpu.h
+@@ -200,6 +200,8 @@
+ 	.count = ARRAY_SIZE(name ## _regs),		\
+ };
+ 
++extern struct platform_driver a6xx_gmu_driver;
++
+ struct adreno_gpu {
+ 	struct msm_gpu base;
+ 	const struct adreno_info *info;

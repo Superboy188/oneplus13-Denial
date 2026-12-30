@@ -1,0 +1,80 @@
+Subject: [PATCH] sensor: match GParamSpec types to the property getters
+
+The getters write a boolean, an unsigned integer and a float, respectively.
+String property declarations cause GLib criticals and can make g_object_get
+store a pointer into a caller's scalar output. Check types before reading.
+Applies to pristine libssc 0.4.4. The regression test needs no sensor service.
+
+--- a/src/libssc-sensor.c
++++ b/src/libssc-sensor.c
+@@ -858,26 +858,26 @@
+ 	g_object_class_install_property (object_class, PROP_DATA_TYPE, properties[PROP_DATA_TYPE]);
+ 
+ 	properties[PROP_STREAM_TYPE] =
+-		g_param_spec_string (SSC_SENSOR_STREAM_TYPE,
++		g_param_spec_uint (SSC_SENSOR_STREAM_TYPE,
+ 				     "Stream type",
+ 				     "The stream type supported by the sensor.",
+-				     NULL,
++				     0, G_MAXUINT, 0,
+ 				     G_PARAM_READABLE);
+ 	g_object_class_install_property (object_class, PROP_STREAM_TYPE, properties[PROP_STREAM_TYPE]);
+ 
+ 	properties[PROP_AVAILABLE] =
+-		g_param_spec_string (SSC_SENSOR_AVAILABLE,
++		g_param_spec_boolean (SSC_SENSOR_AVAILABLE,
+ 				     "Availability",
+ 				     "If the sensor is available for measurements.",
+-				     NULL,
++				     FALSE,
+ 				     G_PARAM_READABLE);
+ 	g_object_class_install_property (object_class, PROP_AVAILABLE, properties[PROP_AVAILABLE]);
+ 
+ 	properties[PROP_SAMPLE_RATE] =
+-		g_param_spec_string (SSC_SENSOR_SAMPLE_RATE,
++		g_param_spec_float (SSC_SENSOR_SAMPLE_RATE,
+ 				     "Sample rate",
+ 				     "The sample rate in Hz supported by the sensor.",
+-				     NULL,
++				     0, G_MAXFLOAT, 0,
+ 				     G_PARAM_READABLE);
+ 	g_object_class_install_property (object_class, PROP_SAMPLE_RATE, properties[PROP_SAMPLE_RATE]);
+ 
+--- a/tests/general.c
++++ b/tests/general.c
+@@ -131,6 +131,27 @@
+ 	g_main_loop_run (loop);
+ }
+ 
++static void
++test_libssc_sensor_properties (void)
++{
++	SSCSensor *sensor = g_object_new (SSC_TYPE_SENSOR, NULL);
++	GObjectClass *klass = G_OBJECT_GET_CLASS (sensor);
++	gboolean available = TRUE;
++	guint stream_type = G_MAXUINT;
++	gfloat sample_rate = -1.0f;
++
++	g_assert_cmpuint (G_PARAM_SPEC_VALUE_TYPE (g_object_class_find_property (klass, SSC_SENSOR_AVAILABLE)), ==, G_TYPE_BOOLEAN);
++	g_assert_cmpuint (G_PARAM_SPEC_VALUE_TYPE (g_object_class_find_property (klass, SSC_SENSOR_STREAM_TYPE)), ==, G_TYPE_UINT);
++	g_assert_cmpuint (G_PARAM_SPEC_VALUE_TYPE (g_object_class_find_property (klass, SSC_SENSOR_SAMPLE_RATE)), ==, G_TYPE_FLOAT);
++	g_object_get (sensor, SSC_SENSOR_AVAILABLE, &available,
++	              SSC_SENSOR_STREAM_TYPE, &stream_type,
++	              SSC_SENSOR_SAMPLE_RATE, &sample_rate, NULL);
++	g_assert_false (available);
++	g_assert_cmpuint (stream_type, ==, 0);
++	g_assert_cmpfloat (sample_rate, ==, 0.0f);
++	g_object_unref (sensor);
++}
++
+ int main (int argc, char *argv[])
+ {
+ 	GLogLevelFlags mask;
+@@ -146,6 +167,7 @@
+ 	g_log_set_always_fatal ((GLogLevelFlags) mask);
+ 
+ 	/* Tests */
++	g_test_add_func("/libssc/sensor/properties", test_libssc_sensor_properties);
+ 	g_test_add_func("/libssc/sensor/unsupported", test_libssc_sensor_unsupported);
+ 	g_test_add_func("/libssc/sensor/unavailable", test_libssc_sensor_unavailable);
+ 	g_test_add_func("/libssc/sensor/no-sample-rate", test_libssc_sensor_no_sample_rate);

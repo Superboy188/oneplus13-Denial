@@ -1,0 +1,244 @@
+--- a/drivers/usb/typec/ucsi/ucsi.h
++++ b/drivers/usb/typec/ucsi/ucsi.h
+@@ -70,6 +70,7 @@
+  * @async_control: Non-blocking control operation
+  * @update_altmodes: Squashes duplicate DP altmodes
+  * @update_connector: Update connector capabilities before registering
++ * @roles_changed: Publish committed partner and roles with connector lock held
+  * @connector_status: Updates connector status, called holding connector lock
+  * @add_partner_altmodes: Start mode selection
+  * @remove_partner_altmodes: Clean mode selection
+@@ -92,6 +93,7 @@
+ 				struct ucsi_altmode *updated);
+ 	void (*update_connector)(struct ucsi_connector *con);
+ 	void (*connector_status)(struct ucsi_connector *con);
++	void (*roles_changed)(struct ucsi_connector *con);
+ 	void (*add_partner_altmodes)(struct ucsi_connector *con);
+ 	void (*remove_partner_altmodes)(struct ucsi_connector *con);
+ };
+--- a/drivers/usb/typec/ucsi/ucsi.c
++++ b/drivers/usb/typec/ucsi/ucsi.c
+@@ -1383,6 +1383,16 @@
+ 			con->num, u_role);
+ }
+ 
++/* connector_status runs before the Type-C class and partner are updated.
++ * Publish the committed roles under the same lock as those updates.
++ */
++static void ucsi_roles_changed(struct ucsi_connector *con)
++{
++	lockdep_assert_held(&con->lock);
++	if (con->ucsi->ops->roles_changed)
++		con->ucsi->ops->roles_changed(con);
++}
++
+ static int ucsi_check_connection(struct ucsi_connector *con)
+ {
+ 	u8 prev_state = UCSI_CONSTAT(con, CONNECTED);
+@@ -1395,8 +1405,10 @@
+ 	}
+ 
+ 	if (UCSI_CONSTAT(con, CONNECTED)) {
+-		if (prev_state)
++		if (prev_state) {
++			ucsi_roles_changed(con);
+ 			return 0;
++		}
+ 		ucsi_register_partner(con);
+ 		ucsi_pwr_opmode_change(con);
+ 		ucsi_partner_change(con);
+@@ -1406,6 +1418,7 @@
+ 		ucsi_unregister_partner(con);
+ 	}
+ 
++	ucsi_roles_changed(con);
+ 	return 0;
+ }
+ 
+@@ -1530,6 +1543,8 @@
+ 		if (!completion_done(&con->complete))
+ 			complete(&con->complete);
+ 	}
++
++	ucsi_roles_changed(con);
+ 
+ 	if (change & UCSI_CONSTAT_CAM_CHANGE)
+ 		ucsi_partner_task(con, ucsi_check_altmodes, 1, HZ);
+@@ -1978,6 +1993,8 @@
+ 		ret = 0;
+ 	}
+ 
++	ucsi_roles_changed(con);
++
+ 	if (con->partner && UCSI_CONSTAT(con, PWR_OPMODE) == UCSI_CONSTAT_PWR_OPMODE_PD) {
+ 		ucsi_register_device_pdos(con);
+ 		ucsi_get_src_pdos(con);
+@@ -2007,6 +2024,7 @@
+ 	if (con->wq) {
+ 		mutex_lock(&con->lock);
+ 		ucsi_unregister_partner(con);
++		ucsi_roles_changed(con);
+ 		/*
+ 		 * queue delayed items immediately so they can execute
+ 		 * and free themselves before the wq is destroyed
+--- a/drivers/usb/typec/ucsi/ucsi_glink.c
++++ b/drivers/usb/typec/ucsi/ucsi_glink.c
+@@ -227,7 +227,23 @@
+ 	}
+ }
+ 
++static void pmic_glink_ucsi_roles_changed(struct ucsi_connector *con)
++{
++	struct pmic_glink_ucsi *ucsi = ucsi_get_drvdata(con->ucsi);
++	bool host_source;
++
++	/* The DWC3 role change is asynchronous. The consumer must sample
++	 * its role switch separately after the root hub becomes available.
++	 */
++	lockdep_assert_held(&con->lock);
++	host_source = con->partner && UCSI_CONSTAT(con, CONNECTED) &&
++		      UCSI_CONSTAT(con, PWR_DIR) == TYPEC_SOURCE &&
++		      typec_get_data_role(con->port) == TYPEC_HOST;
++	pmic_glink_set_host_source(ucsi->client, con->num - 1, host_source);
++}
++
+ static const struct ucsi_operations pmic_glink_ucsi_ops = {
++	.roles_changed = pmic_glink_ucsi_roles_changed,
+ 	.read_version = pmic_glink_ucsi_read_version,
+ 	.read_cci = pmic_glink_ucsi_read_cci,
+ 	.poll_cci = pmic_glink_ucsi_read_cci,
+--- a/include/linux/soc/qcom/pmic_glink.h
++++ b/include/linux/soc/qcom/pmic_glink.h
+@@ -22,12 +22,21 @@
+ };
+ 
+ int pmic_glink_send(struct pmic_glink_client *client, void *data, size_t len);
++int pmic_glink_send_checked(struct pmic_glink_client *client, const void *data,
++			    size_t len, bool (*allowed)(void *));
+ 
+ struct pmic_glink_client *devm_pmic_glink_client_alloc(struct device *dev,
+ 						       unsigned int id,
+ 						       void (*cb)(const void *, size_t, void *),
+ 						       void (*pdr)(void *, int),
+ 						       void *priv);
++/* Set before registering. Callback is atomic and gets the current bitmap
++ * of connectors with a USB host partner role and local source power role.
++ */
++void pmic_glink_client_set_role_cb(struct pmic_glink_client *client,
++				   void (*cb)(void *, unsigned long));
++void pmic_glink_set_host_source(struct pmic_glink_client *client,
++				unsigned int port, bool source);
+ void pmic_glink_client_register(struct pmic_glink_client *client);
+ 
+ #endif
+--- a/drivers/soc/qcom/pmic_glink.c
++++ b/drivers/soc/qcom/pmic_glink.c
+@@ -50,6 +50,7 @@
+ 	/* serializing clients list updates */
+ 	spinlock_t client_lock;
+ 	struct list_head clients;
++	unsigned long host_sources;
+ };
+ 
+ static struct pmic_glink *__pmic_glink;
+@@ -63,6 +64,7 @@
+ 
+ 	void (*cb)(const void *data, size_t len, void *priv);
+ 	void (*pdr_notify)(void *priv, int state);
++	void (*roles_changed)(void *priv, unsigned long sources);
+ 	void *priv;
+ };
+ 
+@@ -94,6 +96,7 @@
+ 	client->id = id;
+ 	client->cb = cb;
+ 	client->pdr_notify = pdr;
++	client->roles_changed = NULL;
+ 	client->priv = priv;
+ 	INIT_LIST_HEAD(&client->node);
+ 
+@@ -103,6 +106,30 @@
+ }
+ EXPORT_SYMBOL_GPL(devm_pmic_glink_client_alloc);
+ 
++void pmic_glink_client_set_role_cb(struct pmic_glink_client *client,
++				   void (*cb)(void *, unsigned long))
++{
++	client->roles_changed = cb;
++}
++EXPORT_SYMBOL_GPL(pmic_glink_client_set_role_cb);
++
++void pmic_glink_set_host_source(struct pmic_glink_client *client,
++				unsigned int port, bool source)
++{
++	struct pmic_glink *pg = client->pg;
++	struct pmic_glink_client *listener;
++
++	if (port >= BITS_PER_LONG)
++		return;
++
++	guard(spinlock_irqsave)(&pg->client_lock);
++	__assign_bit(port, &pg->host_sources, source);
++	list_for_each_entry(listener, &pg->clients, node)
++		if (listener->roles_changed)
++			listener->roles_changed(listener->priv, pg->host_sources);
++}
++EXPORT_SYMBOL_GPL(pmic_glink_set_host_source);
++
+ void pmic_glink_client_register(struct pmic_glink_client *client)
+ {
+ 	struct pmic_glink *pg = client->pg;
+@@ -113,6 +140,8 @@
+ 
+ 	list_add(&client->node, &pg->clients);
+ 	client->pdr_notify(client->priv, pg->client_state);
++	if (client->roles_changed)
++		client->roles_changed(client->priv, pg->host_sources);
+ 
+ 	spin_unlock_irqrestore(&pg->client_lock, flags);
+ }
+@@ -148,6 +177,35 @@
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(pmic_glink_send);
++
++/* A revocable request must not wait inside rpmsg_send() for a TX buffer
++ * after the client has withdrawn permission. Recheck on each attempt.
++ * -ECANCELED is reserved for a request known never to have been sent.
++ */
++int pmic_glink_send_checked(struct pmic_glink_client *client, const void *data,
++			    size_t len, bool (*allowed)(void *))
++{
++	struct pmic_glink *pg = client->pg;
++	unsigned long end = jiffies + PMIC_GLINK_SEND_TIMEOUT;
++	int ret;
++
++	for (;;) {
++		scoped_guard(mutex, &pg->state_lock) {
++			if (!pg->ept)
++				return -ECONNRESET;
++			if (!allowed(client->priv))
++				return -ECANCELED;
++			if (time_after_eq(jiffies, end))
++				return -ETIMEDOUT;
++			ret = rpmsg_trysend(pg->ept, data, len);
++		}
++		/* Native GLINK reports exhausted intents or a full FIFO. */
++		if (ret != -EBUSY && ret != -EAGAIN)
++			return ret == -ECANCELED ? -EIO : ret;
++		usleep_range(1000, 5000);
++	}
++}
++EXPORT_SYMBOL_GPL(pmic_glink_send_checked);
+ 
+ static int pmic_glink_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
+ 				     int len, void *priv, u32 addr)
+@@ -226,6 +284,8 @@
+ 
+ 	if (new_state != pg->client_state) {
+ 		spin_lock_irqsave(&pg->client_lock, flags);
++		if (new_state != SERVREG_SERVICE_STATE_UP)
++			pg->host_sources = 0;
+ 		list_for_each_entry(client, &pg->clients, node)
+ 			client->pdr_notify(client->priv, new_state);
+ 		spin_unlock_irqrestore(&pg->client_lock, flags);

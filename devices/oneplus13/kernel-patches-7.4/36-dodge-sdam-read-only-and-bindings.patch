@@ -1,0 +1,63 @@
+--- a/drivers/nvmem/qcom-spmi-sdam.c
++++ b/drivers/nvmem/qcom-spmi-sdam.c
+@@ -163,7 +163,9 @@
+ 	sdam->sdam_config.size = sdam->size;
+ 	sdam->sdam_config.word_size = 1;
+ 	sdam->sdam_config.reg_read = sdam_read;
+-	sdam->sdam_config.reg_write = sdam_write;
++	/* Do not offer force_ro override for firmware-owned banks. */
++	if (!device_property_present(dev, "read-only"))
++		sdam->sdam_config.reg_write = sdam_write;
+ 	sdam->sdam_config.priv = sdam;
+ 
+ 	nvmem = devm_nvmem_register(&pdev->dev, &sdam->sdam_config);
+--- a/Documentation/devicetree/bindings/input/qcom,spmi-haptics.yaml
++++ b/Documentation/devicetree/bindings/input/qcom,spmi-haptics.yaml
+@@ -84,6 +84,34 @@
+     items:
+       - const: fifo-empty
+ 
++  nvmem:
++    description: Read-only factory calibration bank
++    maxItems: 1
++
++  nvmem-names:
++    const: hap_cfg_sdam
++
++  power-supplies:
++    maxItems: 1
++
++  qcom,flash-controller:
++    description: PM8550 flash controller sharing the power budget
++    $ref: /schemas/types.yaml#/definitions/phandle
++
++  qcom,vbat-low-soc:
++    description: Minimum battery state of charge in percent
++    $ref: /schemas/types.yaml#/definitions/uint32
++    maximum: 100
++
++  qcom,vbat-low-soc-cold:
++    description: Minimum cold battery state of charge in percent
++    $ref: /schemas/types.yaml#/definitions/uint32
++    maximum: 100
++
++  qcom,vbat-low-temp:
++    description: Cold battery threshold in tenths of a degree Celsius
++    $ref: /schemas/types.yaml#/definitions/int32
++
+   qcom,vmax-microvolt:
+     description:
+       Maximum allowed output driving voltage in microvolts, must be a multiple
+--- a/Documentation/devicetree/bindings/soc/qcom/qcom,pmic-glink.yaml
++++ b/Documentation/devicetree/bindings/soc/qcom/qcom,pmic-glink.yaml
+@@ -64,6 +64,10 @@
+       The GPIO indication is used to detect the orientation of the Type-C connector.
+       The array should contain a gpio entry for each PMIC Glink connector, in reg order.
+       It is defined that GPIO active level means "CC2" or Reversed/Flipped orientation.
++
++  monitored-battery:
++    description: Reference to the battery monitored by the remote gauge
++    $ref: /schemas/types.yaml#/definitions/phandle
+ 
+   nvmem-cells:
+     minItems: 3

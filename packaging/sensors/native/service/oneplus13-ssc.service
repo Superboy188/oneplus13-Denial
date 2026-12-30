@@ -1,0 +1,20 @@
+[Unit]
+Description=OnePlus 13 read-only SSC registry
+ConditionPathExists=/dev/disk/by-partlabel/persist
+ConditionPathExists=/dev/fastrpc-adsp-secure
+Conflicts=hexagonrpcd.service
+Before=iio-sensor-proxy.service
+
+[Service]
+Type=exec
+ExecStart=/usr/lib/oneplus13-ssc/prepare --serve
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SETPCAP CAP_SETGID CAP_DAC_READ_SEARCH
+ProtectSystem=strict
+ProtectHome=yes
+PrivateMounts=yes
+DevicePolicy=closed
+DeviceAllow=/dev/disk/by-partlabel/persist r
+DeviceAllow=/dev/fastrpc-adsp-secure rw

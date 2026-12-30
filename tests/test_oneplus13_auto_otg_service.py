@@ -190,3 +190,37 @@ class BootPolicyTests(unittest.TestCase):
 
 
 if __name__=='__main__':unittest.main()
+
+
+class RoleWaitTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.port = Path(tmp.name)
+        (self.port/'power_role').write_text('source [sink]')
+        (self.port/'data_role').write_text('host [device]')
+        self.state = dict(kernel=dict(state=5, source=0), physical=dict(host_source=False))
+
+    def test_idle_waits_only_until_heartbeat_or_role_event(self):
+        with patch.object(auto.select, 'poll') as poll, patch.object(auto.time, 'sleep') as sleep:
+            for events in ([], [(11, auto.select.POLLPRI | auto.select.POLLERR)]):
+                poll.return_value.poll.return_value = events
+                auto.wait_for_role_change(self.state, self.port)
+                poll.return_value.poll.assert_called_with(3000)
+            self.assertEqual(poll.return_value.register.call_count, 4)
+            sleep.assert_not_called()
+
+    def test_host_source_missing_or_swapping_stays_fast(self):
+        with patch.object(auto.select, 'poll') as poll, patch.object(auto.time, 'sleep') as sleep:
+            for field, value in [('source', 1), ('state', 1), ('state', 2)]:
+                old = self.state['kernel'][field]
+                self.state['kernel'][field] = value
+                auto.wait_for_role_change(self.state, self.port)
+                self.state['kernel'][field] = old
+            (self.port/'data_role').write_text('[host] device')
+            auto.wait_for_role_change(self.state, self.port)
+            (self.port/'data_role').unlink()
+            auto.wait_for_role_change(self.state, self.port)
+            self.assertEqual(sleep.call_count, 5)
+            sleep.assert_called_with(.25)
+            poll.return_value.poll.assert_not_called()

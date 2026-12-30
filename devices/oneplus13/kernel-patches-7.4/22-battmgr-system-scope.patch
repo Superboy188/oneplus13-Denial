@@ -1,0 +1,38 @@
+power: supply: qcom_battmgr: identify the system battery on SM8350-class platforms
+
+The battery managed by the PMIC supplies the system. Advertise this
+through the standard scope property so callers can distinguish it from
+accessory batteries without matching the power supply name. This is
+static metadata and does not require a firmware request.
+
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -723,6 +723,12 @@
+ 	enum qcom_battmgr_unit unit = battmgr->unit;
+ 	int ret;
+ 
++	/* Scope describes the physical supply, even before GLINK is up. */
++	if (psp == POWER_SUPPLY_PROP_SCOPE) {
++		val->intval = POWER_SUPPLY_SCOPE_SYSTEM;
++		return 0;
++	}
++
+ 	/* Keep uevents intact until GLINK is ready. The enable worker
+ 	 * republishes all three supplies after subscribing to updates.
+ 	 */
+@@ -1094,6 +1100,7 @@
+ };
+ 
+ static const enum power_supply_property sm8350_bat_props[] = {
++	POWER_SUPPLY_PROP_SCOPE,
+ 	POWER_SUPPLY_PROP_STATUS,
+ 	POWER_SUPPLY_PROP_HEALTH,
+ 	POWER_SUPPLY_PROP_PRESENT,
+@@ -1126,6 +1133,7 @@
+ };
+ 
+ static const enum power_supply_property sm8550_bat_props[] = {
++	POWER_SUPPLY_PROP_SCOPE,
+ 	POWER_SUPPLY_PROP_STATUS,
+ 	POWER_SUPPLY_PROP_HEALTH,
+ 	POWER_SUPPLY_PROP_PRESENT,

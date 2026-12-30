@@ -1,0 +1,582 @@
+From: OnePlus 13 Mainline P0 <oneplus13@local>
+Subject: [PATCH] soc: qcom: OnePlus 13 P0 deep-sleep safety, VT switchless suspend, power key, and ColorOS 17 PAS
+
+Port OnePlus 13 (SM8750) P0 fixes to mainline Linux 7.2:
+1. rpmhpd: keep GFX boot and MXC active/wake votes, allow idle MXC sleep.
+2. gdsc: set GENPD_FLAG_NO_STAY_ON so idle bootloader GDSCs power down.
+3. qcom_q6v5_pas: skip disabled (-ENODEV) memory regions (ColorOS 17.0.2.300).
+4. drm/msm/dpu: call pm_vt_switch_required(dev, false) so system suspend/resume
+   stays on the Wayland compositor without flashing the fbcon log console.
+5. input/pm8941-pwrkey: optional DT-configured short/long press and resume wake
+   reporting (short -> KEY_SLEEP, long -> KEY_POWER, resume -> KEY_WAKEUP).
+6. drm/msm/dsi: release the PHY interface clock on runtime suspend.
+7. qce: drop memory bandwidth and clocks for system sleep when idle.
+
+diff --git a/drivers/clk/qcom/gdsc.c b/drivers/clk/qcom/gdsc.c
+index f419a28f6..8ac5c3472 100644
+--- a/drivers/clk/qcom/gdsc.c
++++ b/drivers/clk/qcom/gdsc.c
+@@ -502,6 +502,7 @@ static int gdsc_init(struct gdsc *sc)
+ 	else
+ 		gdsc_clear_mem_on(sc);
+ 
++	sc->pd.flags |= GENPD_FLAG_NO_STAY_ON;
+ 	if (sc->flags & ALWAYS_ON)
+ 		sc->pd.flags |= GENPD_FLAG_ALWAYS_ON;
+ 	if (!sc->pd.power_off)
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+index 166e3b746..e60eb3446 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+@@ -1456,11 +1456,15 @@ static int dpu_dev_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
+-	return msm_drv_probe(&pdev->dev, dpu_kms_init, &dpu_kms->base);
++	ret = msm_drv_probe(&pdev->dev, dpu_kms_init, &dpu_kms->base);
++	if (!ret)
++		pm_vt_switch_required(&pdev->dev, false);
++	return ret;
+ }
+ 
+ static void dpu_dev_remove(struct platform_device *pdev)
+ {
++	pm_vt_switch_unregister(&pdev->dev);
+ 	component_master_del(&pdev->dev, &msm_drm_ops);
+ }
+ 
+diff --git a/drivers/crypto/qce/core.c b/drivers/crypto/qce/core.c
+index ea5b9689c..9d3034232 100644
+--- a/drivers/crypto/qce/core.c
++++ b/drivers/crypto/qce/core.c
+@@ -90,6 +90,8 @@ static int qce_handle_queue(struct qce_device *qce,
+ 	int ret = 0, err;
+ 
+ 	scoped_guard(mutex, &qce->lock) {
++		if (qce->suspended)
++			return -EAGAIN;
+ 		if (req)
+ 			ret = crypto_enqueue_request(&qce->queue, req);
+ 
+@@ -185,6 +187,57 @@ static int qce_check_version(struct qce_device *qce)
+ 	return 0;
+ }
+ 
++static void qce_disable_clocks(void *data)
++{
++	struct qce_device *qce = data;
++
++	if (!qce->suspended)
++		clk_bulk_disable_unprepare(ARRAY_SIZE(qce->clks), qce->clks);
++}
++
++static int qce_suspend(struct device *dev)
++{
++	struct qce_device *qce = dev_get_drvdata(dev);
++	int ret;
++
++	flush_work(&qce->done_work);
++	guard(mutex)(&qce->lock);
++	/* DMA may still be in progress before done_work is scheduled. */
++	if (qce->req || qce->queue.qlen)
++		return -EBUSY;
++
++	ret = icc_set_bw(qce->mem_path, 0, 0);
++	if (ret)
++		return ret;
++
++	qce_disable_clocks(qce);
++	qce->suspended = true;
++	return 0;
++}
++
++static int qce_resume(struct device *dev)
++{
++	struct qce_device *qce = dev_get_drvdata(dev);
++	int ret;
++
++	guard(mutex)(&qce->lock);
++	ret = clk_bulk_prepare_enable(ARRAY_SIZE(qce->clks), qce->clks);
++	if (ret)
++		return ret;
++
++	ret = icc_set_bw(qce->mem_path, QCE_DEFAULT_MEM_BANDWIDTH,
++			 QCE_DEFAULT_MEM_BANDWIDTH);
++	if (ret) {
++		clk_bulk_disable_unprepare(ARRAY_SIZE(qce->clks), qce->clks);
++		return ret;
++	}
++
++	qce->suspended = false;
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(qce_pm_ops, qce_suspend, qce_resume);
++
+ static int qce_crypto_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -195,6 +248,10 @@ static int qce_crypto_probe(struct platform_device *pdev)
+ 	if (!qce)
+ 		return -ENOMEM;
+ 
++	ret = devm_mutex_init(dev, &qce->lock);
++	if (ret)
++		return ret;
++
+ 	qce->dev = dev;
+ 	platform_set_drvdata(pdev, qce);
+ 
+@@ -206,35 +263,30 @@ static int qce_crypto_probe(struct platform_device *pdev)
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	qce->core = devm_clk_get_optional_enabled(qce->dev, "core");
+-	if (IS_ERR(qce->core))
+-		return PTR_ERR(qce->core);
+-
+-	qce->iface = devm_clk_get_optional_enabled(qce->dev, "iface");
+-	if (IS_ERR(qce->iface))
+-		return PTR_ERR(qce->iface);
+-
+-	qce->bus = devm_clk_get_optional_enabled(qce->dev, "bus");
+-	if (IS_ERR(qce->bus))
+-		return PTR_ERR(qce->bus);
++	qce->clks[0].id = "core";
++	qce->clks[1].id = "iface";
++	qce->clks[2].id = "bus";
++	ret = devm_clk_bulk_get_optional(dev, ARRAY_SIZE(qce->clks), qce->clks);
++	if (ret)
++		return ret;
+ 
+ 	qce->mem_path = devm_of_icc_get(qce->dev, "memory");
+ 	if (IS_ERR(qce->mem_path))
+ 		return PTR_ERR(qce->mem_path);
+ 
+-	ret = icc_set_bw(qce->mem_path, QCE_DEFAULT_MEM_BANDWIDTH, QCE_DEFAULT_MEM_BANDWIDTH);
++	ret = qce_resume(dev);
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = devm_qce_dma_request(qce->dev, &qce->dma);
++	ret = devm_add_action_or_reset(dev, qce_disable_clocks, qce);
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = qce_check_version(qce);
++	ret = devm_qce_dma_request(qce->dev, &qce->dma);
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = devm_mutex_init(qce->dev, &qce->lock);
++	ret = qce_check_version(qce);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -260,6 +312,7 @@ static struct platform_driver qce_crypto_driver = {
+ 	.driver = {
+ 		.name = KBUILD_MODNAME,
+ 		.of_match_table = qce_crypto_of_match,
++		.pm = pm_sleep_ptr(&qce_pm_ops),
+ 	},
+ };
+ module_platform_driver(qce_crypto_driver);
+diff --git a/drivers/crypto/qce/core.h b/drivers/crypto/qce/core.h
+index eb6fa7a8b..83d4081eb 100644
+--- a/drivers/crypto/qce/core.h
++++ b/drivers/crypto/qce/core.h
+@@ -6,6 +6,7 @@
+ #ifndef _CORE_H_
+ #define _CORE_H_
+ 
++#include <linux/clk.h>
+ #include <linux/mutex.h>
+ #include <linux/workqueue.h>
+ 
+@@ -20,9 +21,9 @@
+  * @result: result of current transform
+  * @base: virtual IO base
+  * @dev: pointer to device structure
+- * @core: core device clock
+- * @iface: interface clock
+- * @bus: bus clock
++ * @clks: optional core, interface and bus clocks
++ * @suspended: block new requests while clocks are off
++ * @mem_path: interconnect path to memory
+  * @dma: pointer to dma data
+  * @burst_size: the crypto burst size
+  * @pipe_pair_id: which pipe pair id the device using
+@@ -37,7 +38,8 @@ struct qce_device {
+ 	int result;
+ 	void __iomem *base;
+ 	struct device *dev;
+-	struct clk *core, *iface, *bus;
++	struct clk_bulk_data clks[3];
++	bool suspended;
+ 	struct icc_path *mem_path;
+ 	struct qce_dma_data dma;
+ 	int burst_size;
+diff --git a/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c b/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c
+index 1fb3899b8..b7e8fc0fc 100644
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c
+@@ -5,7 +5,7 @@
+ 
+ #include <linux/clk-provider.h>
+ #include <linux/platform_device.h>
+-#include <linux/pm_clock.h>
++#include <linux/clk.h>
+ #include <linux/pm_runtime.h>
+ #include <dt-bindings/phy/phy.h>
+ 
+@@ -681,22 +681,25 @@ static int dsi_phy_driver_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	phy->ahb_clk = devm_clk_get(dev, "iface");
++	if (IS_ERR(phy->ahb_clk))
++		return dev_err_probe(dev, PTR_ERR(phy->ahb_clk),
++				     "Unable to get iface clk\n");
++
+ 	platform_set_drvdata(pdev, phy);
+ 
+ 	ret = devm_pm_runtime_enable(dev);
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = devm_pm_clk_create(dev);
+-	if (ret)
+-		return ret;
+-
+-	ret = pm_clk_add(dev, "iface");
+-	if (ret < 0)
+-		return dev_err_probe(dev, ret, "Unable to get iface clk\n");
+-
+ 	if (phy->cfg->ops.pll_init) {
++		/* PLL registration reads the handover state from the PHY. */
++		ret = pm_runtime_resume_and_get(dev);
++		if (ret < 0)
++			return ret;
++
+ 		ret = phy->cfg->ops.pll_init(phy);
++		pm_runtime_put(dev);
+ 		if (ret)
+ 			return dev_err_probe(dev, ret,
+ 					     "PLL init failed; need separate clk driver\n");
+@@ -711,8 +714,25 @@ static int dsi_phy_driver_probe(struct platform_device *pdev)
+ 	return 0;
+ }
+ 
++static int dsi_phy_runtime_suspend(struct device *dev)
++{
++	struct msm_dsi_phy *phy = dev_get_drvdata(dev);
++
++	/* A prepared iface clock alone pins DISPCC and its power domain. */
++	clk_disable_unprepare(phy->ahb_clk);
++	return 0;
++}
++
++static int dsi_phy_runtime_resume(struct device *dev)
++{
++	struct msm_dsi_phy *phy = dev_get_drvdata(dev);
++
++	return clk_prepare_enable(phy->ahb_clk);
++}
++
+ static const struct dev_pm_ops dsi_phy_pm_ops = {
+-	SET_RUNTIME_PM_OPS(pm_clk_suspend, pm_clk_resume, NULL)
++	RUNTIME_PM_OPS(dsi_phy_runtime_suspend, dsi_phy_runtime_resume, NULL)
++	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ };
+ 
+ static struct platform_driver dsi_phy_platform_driver = {
+diff --git a/drivers/gpu/drm/msm/dsi/phy/dsi_phy.h b/drivers/gpu/drm/msm/dsi/phy/dsi_phy.h
+index 21a59d66e..d5233bffa 100644
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy.h
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy.h
+@@ -95,6 +95,7 @@ struct msm_dsi_dphy_timing {
+ #define DSI_LANE_MAX			5
+ 
+ struct msm_dsi_phy {
++	struct clk *ahb_clk;
+ 	struct platform_device *pdev;
+ 	void __iomem *base;
+ 	void __iomem *pll_base;
+diff --git a/drivers/pmdomain/qcom/rpmhpd.c b/drivers/pmdomain/qcom/rpmhpd.c
+index ffc46de8d..038efce10 100644
+--- a/drivers/pmdomain/qcom/rpmhpd.c
++++ b/drivers/pmdomain/qcom/rpmhpd.c
+@@ -944,6 +944,13 @@ static int rpmhpd_send_corner(struct rpmhpd *pd, int state,
+ 		return rpmh_write_async(pd->dev, state, &cmd, 1);
+ }
+ 
++static bool rpmhpd_is_dodge(void)
++{
++	/* The bootloader may replace the board compatible with qcom,sun. */
++	return of_machine_is_compatible("oneplus,dodge") ||
++	       of_machine_is_compatible("qcom,sun");
++}
++
+ static void to_active_sleep(struct rpmhpd *pd, unsigned int corner,
+ 			    unsigned int *active, unsigned int *sleep)
+ {
+@@ -987,6 +994,17 @@ static int rpmhpd_aggregate_corner(struct rpmhpd *pd, unsigned int corner)
+ 				&peer_sleep_corner);
+ 	}
+ 
++	/*
++	 * Keep MXC high while awake on Dodge, including votes from MXC_AO.
++	 * Let sync_state send both wake and sleep values so RPMh can cache
++	 * the pair. Only real non-AO consumers should hold MXC during sleep.
++	 */
++	if ((pd == &mxc || pd == &mxc_ao) && rpmhpd_is_dodge()) {
++		this_active_corner = pd->level_count - 1;
++		if (!pd->state_synced)
++			this_sleep_corner = 0;
++	}
++
+ 	active_corner = max(this_active_corner, peer_active_corner);
+ 
+ 	ret = rpmhpd_send_corner(pd, RPMH_ACTIVE_ONLY_STATE, active_corner,
+@@ -1206,6 +1224,8 @@ static void rpmhpd_sync_state(struct device *dev)
+ 		pd = rpmhpds[i];
+ 		if (!pd)
+ 			continue;
++		if (pd == &gfx && rpmhpd_is_dodge())
++			continue;
+ 
+ 		pd->state_synced = true;
+ 		if (pd->enabled)
+diff --git a/drivers/remoteproc/qcom_q6v5_pas.c b/drivers/remoteproc/qcom_q6v5_pas.c
+index 808e96099..4e546451c 100644
+--- a/drivers/remoteproc/qcom_q6v5_pas.c
++++ b/drivers/remoteproc/qcom_q6v5_pas.c
+@@ -673,6 +673,10 @@ static int qcom_pas_assign_memory_region(struct qcom_pas *pas)
+ 		ret = of_reserved_mem_region_to_resource(pas->dev->of_node,
+ 							 pas->region_assign_idx + offset,
+ 							 &res);
++		if (ret == -ENODEV) {
++			pas->region_assign_size[offset] = 0;
++			continue;
++		}
+ 		if (ret) {
+ 			dev_err(pas->dev, "unable to resolve shareable memory-region index %d\n",
+ 				offset);
+@@ -718,6 +722,9 @@ static void qcom_pas_unassign_memory_region(struct qcom_pas *pas)
+ 		return;
+ 
+ 	for (offset = 0; offset < pas->region_assign_count; ++offset) {
++		if (!pas->region_assign_size[offset])
++			continue;
++
+ 		perm.vmid = QCOM_SCM_VMID_HLOS;
+ 		perm.perm = QCOM_SCM_PERM_RW;
+ 
+diff --git a/drivers/input/misc/pm8941-pwrkey.c b/drivers/input/misc/pm8941-pwrkey.c
+index 53249d2c0..396de3cb0 100644
+--- a/drivers/input/misc/pm8941-pwrkey.c
++++ b/drivers/input/misc/pm8941-pwrkey.c
+@@ -8,15 +8,18 @@
+ #include <linux/errno.h>
+ #include <linux/input.h>
+ #include <linux/interrupt.h>
++#include <linux/jiffies.h>
+ #include <linux/kernel.h>
+ #include <linux/ktime.h>
+ #include <linux/log2.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/platform_device.h>
+ #include <linux/reboot.h>
+ #include <linux/regmap.h>
++#include <linux/workqueue.h>
+ 
+ #define PON_REV2			0x01
+ 
+@@ -78,9 +81,19 @@ struct pm8941_pwrkey {
+ 	struct notifier_block reboot_notifier;
+ 
+ 	u32 code;
++	u32 short_code;
++	u32 long_press_ms;
+ 	u32 sw_debounce_time_us;
+ 	ktime_t sw_debounce_end_time;
++	ktime_t resume_grace_until;
++	struct mutex lock;
++	struct delayed_work long_press_work;
+ 	bool last_status;
++	bool pressed;
++	bool long_reported;
++	bool wake_suppressed;
++	bool wake_consumed;
++	bool in_suspend;
+ 	const struct pm8941_data *data;
+ };
+ 
+@@ -146,6 +159,85 @@ static int pm8941_reboot_notify(struct notifier_block *nb,
+ 	return NOTIFY_DONE;
+ }
+ 
++static void pm8941_pwrkey_long_press_work(struct work_struct *work)
++{
++	struct pm8941_pwrkey *pwrkey = container_of(work, struct pm8941_pwrkey,
++						    long_press_work.work);
++
++	mutex_lock(&pwrkey->lock);
++	if (pwrkey->pressed && !pwrkey->long_reported &&
++	    !pwrkey->wake_suppressed && !pwrkey->in_suspend) {
++		pwrkey->long_reported = true;
++		input_report_key(pwrkey->input, pwrkey->code, 1);
++		input_sync(pwrkey->input);
++	}
++	mutex_unlock(&pwrkey->lock);
++}
++
++static void pm8941_pwrkey_report_short_long(struct pm8941_pwrkey *pwrkey,
++					    bool sts)
++{
++	ktime_t now = ktime_get_boottime();
++	bool in_resume_grace;
++
++	mutex_lock(&pwrkey->lock);
++	in_resume_grace = pwrkey->in_suspend ||
++			  (!pwrkey->wake_consumed &&
++			   ktime_before(now, pwrkey->resume_grace_until));
++
++	if (sts) {
++		if (pwrkey->pressed) {
++			mutex_unlock(&pwrkey->lock);
++			return;
++		}
++		pwrkey->pressed = true;
++		pwrkey->last_status = true;
++		pwrkey->long_reported = false;
++
++		if (in_resume_grace) {
++			pwrkey->wake_consumed = true;
++			pwrkey->wake_suppressed = true;
++			input_report_key(pwrkey->input, KEY_WAKEUP, 1);
++			input_sync(pwrkey->input);
++			input_report_key(pwrkey->input, KEY_WAKEUP, 0);
++			input_sync(pwrkey->input);
++		} else {
++			pwrkey->wake_suppressed = false;
++			schedule_delayed_work(&pwrkey->long_press_work,
++					      msecs_to_jiffies(pwrkey->long_press_ms));
++		}
++	} else {
++		bool was_pressed = pwrkey->pressed;
++		bool long_reported = pwrkey->long_reported;
++		bool wake_suppressed = pwrkey->wake_suppressed;
++
++		cancel_delayed_work(&pwrkey->long_press_work);
++		pwrkey->pressed = false;
++		pwrkey->last_status = false;
++		pwrkey->long_reported = false;
++		pwrkey->wake_suppressed = false;
++
++		if (long_reported) {
++			input_report_key(pwrkey->input, pwrkey->code, 0);
++			input_sync(pwrkey->input);
++		} else if (wake_suppressed) {
++			/* Wake press already emitted KEY_WAKEUP; ignore release. */
++		} else if (!was_pressed && in_resume_grace) {
++			pwrkey->wake_consumed = true;
++			input_report_key(pwrkey->input, KEY_WAKEUP, 1);
++			input_sync(pwrkey->input);
++			input_report_key(pwrkey->input, KEY_WAKEUP, 0);
++			input_sync(pwrkey->input);
++		} else {
++			input_report_key(pwrkey->input, pwrkey->short_code, 1);
++			input_sync(pwrkey->input);
++			input_report_key(pwrkey->input, pwrkey->short_code, 0);
++			input_sync(pwrkey->input);
++		}
++	}
++	mutex_unlock(&pwrkey->lock);
++}
++
+ static irqreturn_t pm8941_pwrkey_irq(int irq, void *_data)
+ {
+ 	struct pm8941_pwrkey *pwrkey = _data;
+@@ -171,6 +263,11 @@ static irqreturn_t pm8941_pwrkey_irq(int irq, void *_data)
+ 		pwrkey->sw_debounce_end_time = ktime_add_us(ktime_get(),
+ 						pwrkey->sw_debounce_time_us);
+ 
++	if (pwrkey->short_code) {
++		pm8941_pwrkey_report_short_long(pwrkey, !!sts);
++		return IRQ_HANDLED;
++	}
++
+ 	/*
+ 	 * Simulate a press event in case a release event occurred without a
+ 	 * corresponding press event.
+@@ -224,6 +321,22 @@ static int pm8941_pwrkey_suspend(struct device *dev)
+ {
+ 	struct pm8941_pwrkey *pwrkey = dev_get_drvdata(dev);
+ 
++	if (pwrkey->short_code) {
++		mutex_lock(&pwrkey->lock);
++		pwrkey->in_suspend = true;
++		pwrkey->wake_consumed = false;
++		if (pwrkey->long_reported) {
++			input_report_key(pwrkey->input, pwrkey->code, 0);
++			input_sync(pwrkey->input);
++		}
++		pwrkey->pressed = false;
++		pwrkey->last_status = false;
++		pwrkey->long_reported = false;
++		pwrkey->wake_suppressed = false;
++		mutex_unlock(&pwrkey->lock);
++		cancel_delayed_work_sync(&pwrkey->long_press_work);
++	}
++
+ 	if (device_may_wakeup(dev))
+ 		enable_irq_wake(pwrkey->irq);
+ 
+@@ -234,6 +347,13 @@ static int pm8941_pwrkey_resume(struct device *dev)
+ {
+ 	struct pm8941_pwrkey *pwrkey = dev_get_drvdata(dev);
+ 
++	if (pwrkey->short_code) {
++		mutex_lock(&pwrkey->lock);
++		pwrkey->in_suspend = false;
++		pwrkey->resume_grace_until = ktime_add_ms(ktime_get_boottime(), 1200);
++		mutex_unlock(&pwrkey->lock);
++	}
++
+ 	if (device_may_wakeup(dev))
+ 		disable_irq_wake(pwrkey->irq);
+ 
+@@ -333,7 +453,20 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 	}
+ 
++	mutex_init(&pwrkey->lock);
++	INIT_DELAYED_WORK(&pwrkey->long_press_work, pm8941_pwrkey_long_press_work);
++
+ 	input_set_capability(pwrkey->input, EV_KEY, pwrkey->code);
++	if (!of_property_read_u32(pdev->dev.of_node, "linux,short-press-code",
++				  &pwrkey->short_code) && pwrkey->short_code) {
++		if (of_property_read_u32(pdev->dev.of_node, "long-press-ms",
++					 &pwrkey->long_press_ms) ||
++		    !pwrkey->long_press_ms)
++			pwrkey->long_press_ms = 800;
++		pwrkey->wake_consumed = true;
++		input_set_capability(pwrkey->input, EV_KEY, pwrkey->short_code);
++		input_set_capability(pwrkey->input, EV_KEY, KEY_WAKEUP);
++	}
+ 
+ 	pwrkey->input->name = pwrkey->data->name;
+ 	pwrkey->input->phys = pwrkey->data->phys;
+@@ -416,6 +549,8 @@ static void pm8941_pwrkey_remove(struct platform_device *pdev)
+ {
+ 	struct pm8941_pwrkey *pwrkey = platform_get_drvdata(pdev);
+ 
++	if (pwrkey->short_code)
++		cancel_delayed_work_sync(&pwrkey->long_press_work);
+ 	if (pwrkey->data->supports_ps_hold_poff_config)
+ 		unregister_reboot_notifier(&pwrkey->reboot_notifier);
+ }

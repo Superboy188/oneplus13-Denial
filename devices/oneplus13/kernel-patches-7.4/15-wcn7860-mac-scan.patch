@@ -1,0 +1,91 @@
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -4,6 +4,7 @@
+  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
+ 
++#include <linux/of_net.h>
+ #include <net/mac80211.h>
+ #include <net/cfg80211.h>
+ #include <linux/etherdevice.h>
+@@ -5309,8 +5310,11 @@
+ 	if (!ar->scan.range_tx_paused)
+ 		return;
+ 
+-	/* completion may precede firmware home-channel return */
+-	msleep(ar->scan.range_req->min_rest_time);
++	/* A matching post-excursion BSS event confirms home-channel
++	 * return. Keep the previous guard when firmware omits it.
++	 */
++	if (!READ_ONCE(ar->scan.range_home))
++		msleep(ar->scan.range_req->min_rest_time);
+ 
+ 	ar->scan.range_tx_paused = false;
+ 	ieee80211_wake_queues(ath12k_ar_to_hw(ar));
+@@ -5329,6 +5333,10 @@
+ 	if (ieee80211_queue_stopped(hw, 0))
+ 		return -EBUSY;
+ 
++	spin_lock_bh(&ar->data_lock);
++	ar->scan.range_away = false;
++	WRITE_ONCE(ar->scan.range_home, false);
++	spin_unlock_bh(&ar->data_lock);
+ 	ar->scan.range_tx_paused = true;
+ 	ieee80211_stop_queues(hw);
+ 	synchronize_net();
+@@ -15193,6 +15201,18 @@
+ 
+ 	wiphy->max_ap_assoc_sta = 0;
+ 
++	/* A phone has one logical radio. Prefer its firmware node (including
++	 * a standard mac-address nvmem cell) over a volatile WMI address.
++	 * Keep multi-radio address allocation and unprovisioned boards intact.
++	 */
++	if (ab->hw_rev == ATH12K_HW_WCN7860_HW20 && ah->num_radio == 1 &&
++	    ab->num_radios == 1) {
++		u8 addr[ETH_ALEN] __aligned(2);
++
++		if (!of_get_mac_address(ab->dev->of_node, addr))
++			ether_addr_copy(ab->mac_addr, addr);
++	}
++
+ 	for_each_ar(ah, ar, i) {
+ 		u32 ht_cap_info = 0;
+ 
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -632,6 +632,8 @@
+ 		enum ath12k_scan_state state;
+ 		bool is_roc;
+ 		bool range_tx_paused;
++		bool range_away;
++		bool range_home;
+ 		atomic_t range_trace_count;
+ 		int roc_freq;
+ 		bool roc_notify;
+--- a/drivers/net/wireless/ath/ath12k/wmi.c
++++ b/drivers/net/wireless/ath/ath12k/wmi.c
+@@ -7575,9 +7575,23 @@
+ 		ath12k_wmi_event_scan_completed(ar);
+ 		break;
+ 	case WMI_SCAN_EVENT_BSS_CHANNEL:
++		if (ar->scan.range_req && ar->scan.state == ATH12K_SCAN_RUNNING &&
++		    ar->scan.arvif &&
++		    ar->scan.arvif->vdev_id == le32_to_cpu(scan_ev.vdev_id) &&
++		    ar->scan.range_req->scan_id == le32_to_cpu(scan_ev.scan_id)) {
++			if (ar->scan.range_away)
++				WRITE_ONCE(ar->scan.range_home, true);
++		}
+ 		ath12k_wmi_event_scan_bss_chan(ar);
+ 		break;
+ 	case WMI_SCAN_EVENT_FOREIGN_CHAN:
++		if (ar->scan.range_req && ar->scan.state == ATH12K_SCAN_RUNNING &&
++		    ar->scan.arvif &&
++		    ar->scan.arvif->vdev_id == le32_to_cpu(scan_ev.vdev_id) &&
++		    ar->scan.range_req->scan_id == le32_to_cpu(scan_ev.scan_id)) {
++			ar->scan.range_away = true;
++			WRITE_ONCE(ar->scan.range_home, false);
++		}
+ 		ath12k_wmi_event_scan_foreign_chan(ar, le32_to_cpu(scan_ev.channel_freq));
+ 		break;
+ 	case WMI_SCAN_EVENT_START_FAILED:

@@ -1,0 +1,12 @@
+{
+  "appearance": {
+    "shellScales": {
+      "DSI-1": 0.85
+    }
+  },
+  "overlays": {
+    "launcher": {
+      "width": 620
+    }
+  }
+}

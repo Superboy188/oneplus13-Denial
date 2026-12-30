@@ -534,18 +534,16 @@ def main():
             Fdt(target_sections['dtb']).nodes!=target_tree.nodes):
         raise ValueError('Infrared/USB-role DTB changed')
     nfc_files=m.get('nfc_files',{})
-    if (set(nfc_files)!={'usr/lib/systemd/system/oneplus13-nfc.service',
-                         'usr/libexec/oneplus13-ram-nfc-poll.py'} or
-            m.get('nfc_service_auto_started') is not True or
+    if (set(nfc_files)!={'usr/libexec/oneplus13-ram-nfc-poll.py'} or
+            m.get('nfc_service_auto_started') is not False or
             m.get('nfc_poll_auto_started') is not False or
             m.get('nfc_poll_requires_host_overlay') is not False or
             m.get('nfc_controller_bind_hardware_qualified') is not False or
             m.get('nfc_tag_poll_hardware_qualified') is not False):
-        raise ValueError('Missing reviewed default NFC service')
+        raise ValueError('Unexpected NFC autostart or diagnostic manifest')
     for name,digest in nfc_files.items():
         raw=subprocess.check_output(['unsquashfs','-cat',str(root/'rootfs.squashfs'),name])
-        source=(Path(__file__).resolve().parents[2]/('tools/oneplus13/ram-nfc-poll.py'
-                if name.endswith('ram-nfc-poll.py') else 'devices/oneplus13/nfc/oneplus13-nfc.service'))
+        source=Path(__file__).resolve().parents[2]/'tools/oneplus13/ram-nfc-poll.py'
         if hashlib.sha256(raw).hexdigest()!=digest or sha256(source)!=digest:
             raise ValueError('NFC runtime differs from manifest or checked-out source')
     nfc_review=m.get('nfc_dtb_review',{})
@@ -646,7 +644,7 @@ def main():
             'peripheral_probe_auto_started':False,
             'targets_ir_usb_files_verified':len(target_files),
             'targets_ir_usb_auto_started':False,
-            'nfc_files_verified':len(nfc_files),'nfc_service_auto_started':True,
+            'nfc_files_verified':len(nfc_files),'nfc_service_auto_started':False,
             'modem_files_verified':len(modem_files),'modem_service_auto_started':True,
             'experimental_video_files_verified':len(video_files),'video_auto_started':False,
             'video_probe_runtime_files_verified':len(video_runtime),

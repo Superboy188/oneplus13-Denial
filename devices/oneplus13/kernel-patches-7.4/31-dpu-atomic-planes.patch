@@ -1,0 +1,163 @@
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+@@ -672,14 +672,14 @@
+ 				| DPU_ENCODER_FRAME_EVENT_ERROR
+ 				| DPU_ENCODER_FRAME_EVENT_PANEL_DEAD)) {
+ 
+-		if (atomic_read(&dpu_crtc->frame_pending) < 1) {
+-			/* ignore vblank when not pending */
+-		} else if (atomic_dec_return(&dpu_crtc->frame_pending) == 0) {
++		int pending = atomic_dec_if_positive(&dpu_crtc->frame_pending);
++
++		if (!pending) {
+ 			/* release bandwidth and other resources */
+ 			trace_dpu_crtc_frame_event_done(DRMID(crtc),
+ 							fevent->event);
+ 			dpu_core_perf_crtc_release_bw(crtc);
+-		} else {
++		} else if (pending > 0) {
+ 			trace_dpu_crtc_frame_event_more_pending(DRMID(crtc),
+ 								fevent->event);
+ 		}
+@@ -1109,17 +1109,22 @@
+ 
+ 	DPU_ATRACE_BEGIN("crtc_commit");
+ 
++	/* Only a real kickoff owns a frame vote. Atomic checks can be
++	 * repeated, rejected or TEST_ONLY, and flushes can be coalesced.
++	 */
++	atomic_inc(&dpu_kms->bandwidth_ref);
++
+ 	drm_for_each_encoder_mask(encoder, crtc->dev,
+ 			crtc->state->encoder_mask) {
+ 		if (!dpu_encoder_is_valid_for_commit(encoder)) {
+ 			DRM_DEBUG_ATOMIC("invalid FB not kicking off crtc\n");
+-			goto end;
++			goto put_bw;
+ 		}
+ 	}
+ 
+ 	if (drm_crtc_in_clone_mode(crtc->state)) {
+ 		if (dpu_crtc_kickoff_clone_mode(crtc))
+-			goto end;
++			goto put_bw;
+ 	} else {
+ 		/*
+ 		 * Encoder will flush/start now, unless it has a tx pending.
+@@ -1141,14 +1146,20 @@
+ 	if (atomic_inc_return(&dpu_crtc->frame_pending) == 1) {
+ 		/* acquire bandwidth and other resources */
+ 		DRM_DEBUG_ATOMIC("crtc%d first commit\n", crtc->base.id);
+-	} else
++	} else {
++		dpu_core_perf_crtc_release_bw(crtc);
+ 		DRM_DEBUG_ATOMIC("crtc%d commit\n", crtc->base.id);
++	}
+ 
+ 	dpu_crtc->play_count++;
+ 
+ 	reinit_completion(&dpu_crtc->frame_done_comp);
+ 
+-end:
++	DPU_ATRACE_END("crtc_commit");
++	return;
++
++put_bw:
++	dpu_core_perf_crtc_release_bw(crtc);
+ 	DPU_ATRACE_END("crtc_commit");
+ }
+ 
+@@ -1209,6 +1220,7 @@
+ 	struct drm_encoder *encoder;
+ 	unsigned long flags;
+ 	bool release_bandwidth = false;
++	int pending;
+ 
+ 	DRM_DEBUG_KMS("crtc%d\n", crtc->base.id);
+ 
+@@ -1254,13 +1266,15 @@
+ 	trace_dpu_crtc_disable(DRMID(crtc), false, dpu_crtc);
+ 	dpu_crtc->enabled = false;
+ 
+-	if (atomic_read(&dpu_crtc->frame_pending)) {
+-		trace_dpu_crtc_disable_frame_pending(DRMID(crtc),
+-				     atomic_read(&dpu_crtc->frame_pending));
+-		if (release_bandwidth)
+-			dpu_core_perf_crtc_release_bw(crtc);
+-		atomic_set(&dpu_crtc->frame_pending, 0);
+-	}
++	/* Claim any outstanding frame exactly once, even on timeout. */
++	pending = atomic_xchg(&dpu_crtc->frame_pending, 0);
++	if (pending) {
++		trace_dpu_crtc_disable_frame_pending(DRMID(crtc), pending);
++		dpu_core_perf_crtc_release_bw(crtc);
++	}
++	/* Video mode also holds a separate enable-to-disable vote. */
++	if (release_bandwidth)
++		dpu_core_perf_crtc_release_bw(crtc);
+ 
+ 	dpu_core_perf_crtc_update(crtc, 0);
+ 
+@@ -1605,8 +1619,6 @@
+ 		dpu_pstate->needs_dirtyfb = needs_dirtyfb;
+ 	}
+ 
+-	atomic_inc(&_dpu_crtc_get_kms(crtc)->bandwidth_ref);
+-
+ 	rc = dpu_core_perf_crtc_check(crtc, crtc_state);
+ 	if (rc) {
+ 		DPU_ERROR("crtc%d failed performance check %d\n",
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+@@ -966,6 +966,10 @@
+ 		pipe_cfg = &pstate->pipe_cfg[cfg_idx];
+ 		r_pipe_cfg = &pstate->pipe_cfg[cfg_idx + 1];
+ 
++		/* Multirect eligibility is checked before atomic_check_pipe().
++		 * Do not use the previous frame's rotation for allocation.
++		 */
++		pipe_cfg->rotation = new_plane_state->rotation;
+ 		drm_rect_fp_to_int(&pipe_cfg->src_rect, &new_plane_state->src);
+ 
+ 		drm_rect_rotate(&pipe_cfg->src_rect,
+@@ -1043,7 +1047,7 @@
+ 	    drm_rect_height(&pipe_cfg->src_rect) != drm_rect_height(&pipe_cfg->dst_rect))
+ 		return false;
+ 
+-	if (pipe_cfg->rotation & DRM_MODE_ROTATE_90)
++	if (drm_rotation_90_or_270(pipe_cfg->rotation))
+ 		return false;
+ 
+ 	if (MSM_FORMAT_IS_YUV(fmt))
+@@ -1239,15 +1243,29 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	if (!plane_state->visible)
++	if (!plane_state->visible) {
++		struct dpu_plane_state *pstate = to_dpu_plane_state(plane_state);
++
++		/* A cloned virtual state can still name another plane's new
++		 * SSPP. Never clear its multirect or program its CSC on disable.
++		 */
++		if (dpu_use_virtual_planes) {
++			memset(pstate->pipe, 0, sizeof(pstate->pipe));
++			memset(pstate->pipe_cfg, 0, sizeof(pstate->pipe_cfg));
++		}
+ 		return 0;
++	}
+ 
+ 	/*
+ 	 * Force resource reallocation if the format of FB or src/dst have
+ 	 * changed. We might need to allocate different SSPP or SSPPs for this
+ 	 * plane than the one used previously.
+ 	 */
+-	if (!old_plane_state || !old_plane_state->fb ||
++	if (!old_plane_state || !old_plane_state->visible ||
++	    !old_plane_state->fb ||
++	    old_plane_state->rotation != plane_state->rotation ||
++	    !drm_rect_equals(&old_plane_state->src, &plane_state->src) ||
++	    !drm_rect_equals(&old_plane_state->dst, &plane_state->dst) ||
+ 	    old_plane_state->src_w != plane_state->src_w ||
+ 	    old_plane_state->src_h != plane_state->src_h ||
+ 	    old_plane_state->crtc_w != plane_state->crtc_w ||

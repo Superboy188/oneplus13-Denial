@@ -16,13 +16,21 @@
 #define usleep_range(a,b) ((void)(a),(void)(b))
 #define CHECK(c) do { if (!(c)) { fprintf(stderr,"Failure line %d: %s\n",__LINE__,#c); return 1; } } while (0)
 struct regmap { unsigned int regs[128]; };
-struct aw_device { struct regmap *regmap; void *dev; };
+#define AW88461_HOST_TEST
+#include "aw88461-profile.h"
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define get_unaligned_le16(p) aw88461_le16(p)
+struct aw_sec_data_desc { unsigned int len; const u8 *data; };
+struct aw_device { struct regmap *regmap; void *dev; unsigned int channel; };
 struct gpio_desc { unsigned int asserted; };
 struct aw88461 {
 	struct aw_device aw_dev;
 	struct gpio_desc *reset;
 	unsigned int volume,profile_volume,profile_txen;
 	bool enabled,running,powered,faulted;
+	const struct aw_sec_data_desc *profiles[2];
+	unsigned int profile,i2s;
+	bool params_valid;
 };
 static unsigned int calls,fail_at,stop_at_read;
 static bool unsafe_unmute;
@@ -47,3 +55,12 @@ static int regmap_read(struct regmap *map,unsigned int reg,unsigned int *value)
 #define regmap_read_poll_timeout(map,reg,value,condition,delay,timeout) \
 	({ int result=regmap_read(map,reg,&value); if (!result && !(condition)) result=-ETIMEDOUT; result; })
 static void gpiod_set_value_cansleep(struct gpio_desc *gpio,int value) { gpio->asserted=value; }
+static int regmap_write(struct regmap *map, unsigned int reg, unsigned int value)
+{
+	if (++calls == fail_at)
+		return -EIO;
+	if (reg == 4 && ((value & 0x8103) != 0x8103 || (value & BIT(13))))
+		unsafe_unmute = true;
+	map->regs[reg] = value;
+	return 0;
+}

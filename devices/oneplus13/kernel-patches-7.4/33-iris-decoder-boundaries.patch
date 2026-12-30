@@ -1,0 +1,169 @@
+--- a/drivers/media/platform/qcom/iris/iris_buffer.c
++++ b/drivers/media/platform/qcom/iris/iris_buffer.c
+@@ -874,21 +874,26 @@
+ 				 struct vb2_v4l2_buffer *vbuf)
+ {
+ 	u32 mask = V4L2_BUF_FLAG_TIMECODE | V4L2_BUF_FLAG_TSTAMP_SRC_MASK;
++	u32 idx = inst->metadata_idx;
+ 	u32 i;
+ 
+-	for (i = 0; i < ARRAY_SIZE(inst->tss); ++i) {
+-		if (inst->tss[i].ts_ns != timestamp_ns)
++	/* metadata_idx names the next write, possibly one past the end.
++	 * Search newest first. An unmatched timestamp (e.g. an empty LAST)
++	 * must not inherit another frame's timecode.
++	 */
++	vbuf->flags &= ~mask;
++	memset(&vbuf->timecode, 0, sizeof(vbuf->timecode));
++	for (i = 0; i < ARRAY_SIZE(inst->tss); i++) {
++		if (!idx)
++			idx = ARRAY_SIZE(inst->tss);
++		idx--;
++		if (inst->tss[idx].ts_ns != timestamp_ns)
+ 			continue;
+ 
+-		vbuf->flags &= ~mask;
+-		vbuf->flags |= inst->tss[i].flags;
+-		vbuf->timecode = inst->tss[i].tc;
++		vbuf->flags |= inst->tss[idx].flags;
++		vbuf->timecode = inst->tss[idx].tc;
+ 		return;
+ 	}
+-
+-	vbuf->flags &= ~mask;
+-	vbuf->flags |= inst->tss[inst->metadata_idx].flags;
+-	vbuf->timecode = inst->tss[inst->metadata_idx].tc;
+ }
+ 
+ int iris_vb2_buffer_done(struct iris_inst *inst, struct iris_buffer *buf)
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
+@@ -362,18 +362,6 @@
+ 	bool found = false;
+ 	int ret;
+ 
+-	if (hfi_buffer->flags & HFI_BUF_FW_FLAG_LAST) {
+-		ret = iris_inst_sub_state_change_drain_last(inst);
+-		if (ret)
+-			return ret;
+-	}
+-
+-	if (hfi_buffer->flags & HFI_BUF_FW_FLAG_PSC_LAST) {
+-		ret = iris_hfi_gen2_drc_last(inst);
+-		if (ret)
+-			return ret;
+-	}
+-
+ 	v4l2_m2m_for_each_dst_buf_safe(m2m_ctx, m2m_buffer, n) {
+ 		buf = to_iris_buffer(&m2m_buffer->vb);
+ 		if (buf->index == hfi_buffer->index &&
+@@ -389,6 +377,18 @@
+ 	if (!(buf->attr & BUF_ATTR_QUEUED))
+ 		return -EINVAL;
+ 
++	if (hfi_buffer->flags & HFI_BUF_FW_FLAG_LAST) {
++		ret = iris_inst_sub_state_change_drain_last(inst);
++		if (ret)
++			return ret;
++	}
++
++	if (hfi_buffer->flags & HFI_BUF_FW_FLAG_PSC_LAST) {
++		ret = iris_hfi_gen2_drc_last(inst);
++		if (ret)
++			return ret;
++	}
++
+ 	if (!hfi_buffer->data_size && inst->state == IRIS_INST_STREAMING &&
+ 	    !to_iris_inst_hfi_gen2(inst)->stopping &&
+ 	    !(hfi_buffer->flags & (HFI_BUF_FW_FLAG_LAST | HFI_BUF_FW_FLAG_PSC_LAST)))
+@@ -409,9 +409,8 @@
+ 		iris_free_retired_dpbs(inst);
+ 
+ 	if (!buf->data_size && inst->state == IRIS_INST_STREAMING &&
+-	    !(hfi_buffer->flags & HFI_BUF_FW_FLAG_LAST)) {
++	    !(buf->flags & V4L2_BUF_FLAG_LAST))
+ 		buf->flags |= V4L2_BUF_FLAG_ERROR;
+-	}
+ 
+ 	return 0;
+ }
+--- a/drivers/media/platform/qcom/iris/iris_vdec.c
++++ b/drivers/media/platform/qcom/iris/iris_vdec.c
+@@ -553,7 +553,6 @@
+ 
+ 	if (inst->sub_state & IRIS_INST_SUB_DRC &&
+ 	    inst->sub_state & IRIS_INST_SUB_DRC_LAST) {
+-		vb2_clear_last_buffer_dequeued(dst_vq);
+ 		clear_sub_state = IRIS_INST_SUB_DRC | IRIS_INST_SUB_DRC_LAST;
+ 
+ 		if (inst->sub_state & IRIS_INST_SUB_INPUT_PAUSE) {
+@@ -572,7 +571,6 @@
+ 		}
+ 	} else if (inst->sub_state & IRIS_INST_SUB_DRAIN &&
+ 		   inst->sub_state & IRIS_INST_SUB_DRAIN_LAST) {
+-		vb2_clear_last_buffer_dequeued(dst_vq);
+ 		clear_sub_state = IRIS_INST_SUB_DRAIN | IRIS_INST_SUB_DRAIN_LAST;
+ 		if (inst->sub_state & IRIS_INST_SUB_INPUT_PAUSE) {
+ 			if (hfi_ops->session_resume_drain) {
+@@ -602,7 +600,17 @@
+ 		return -EBUSY;
+ 	}
+ 
+-	return iris_inst_change_sub_state(inst, clear_sub_state, 0);
++	ret = iris_inst_change_sub_state(inst, clear_sub_state, 0);
++	if (ret)
++		return ret;
++
++	/* Only a successful resume starts a new LAST/EOS cycle. */
++	vb2_clear_last_buffer_dequeued(dst_vq);
++	inst->last_buffer_dequeued = false;
++	if (clear_sub_state & IRIS_INST_SUB_DRAIN)
++		v4l2_m2m_clear_state(inst->m2m_ctx);
++
++	return 0;
+ }
+ 
+ int iris_vdec_stop_cmd(struct iris_inst *inst)
+--- a/drivers/media/platform/qcom/iris/iris_common.c
++++ b/drivers/media/platform/qcom/iris/iris_common.c
+@@ -151,6 +151,8 @@
+ 		return ret;
+ 
+ 	inst->last_buffer_dequeued = false;
++	if (inst->domain == DECODER)
++		v4l2_m2m_clear_state(inst->m2m_ctx);
+ 
+ 	return iris_inst_change_sub_state(inst, clear_sub_state, 0);
+ }
+@@ -243,6 +245,14 @@
+ 
+ 	iris_flush_deferred_buffers(inst, buffer_type);
+ 
++	/* Old CAPTURE frames can outlive OUTPUT STREAMOFF on a seek.
++	 * Retire the metadata ring only once both queues are stopped.
++	 */
++	if (inst->state == IRIS_INST_INIT) {
++		memset(inst->tss, 0, sizeof(inst->tss));
++		inst->metadata_idx = 0;
++	}
++
+ 	return 0;
+ 
+ error:
+--- a/drivers/media/platform/qcom/iris/iris_vidc.c
++++ b/drivers/media/platform/qcom/iris/iris_vidc.c
+@@ -594,6 +594,14 @@
+ 	if (inst->state == IRIS_INST_DEINIT)
+ 		goto unlock;
+ 
++	/* A drain needs both queues. The decoder API specifies success
++	 * without starting a drain if either queue is not streaming.
++	 */
++	if (dec->cmd == V4L2_DEC_CMD_STOP && inst->state != IRIS_INST_ERROR &&
++	    (!vb2_is_streaming(v4l2_m2m_get_src_vq(inst->m2m_ctx)) ||
++	     !vb2_is_streaming(v4l2_m2m_get_dst_vq(inst->m2m_ctx))))
++		goto unlock;
++
+ 	if (!iris_allow_cmd(inst, dec->cmd)) {
+ 		ret = -EBUSY;
+ 		goto unlock;

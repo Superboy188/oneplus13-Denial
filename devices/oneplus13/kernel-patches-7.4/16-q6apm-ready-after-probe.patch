@@ -1,0 +1,81 @@
+Subject: [PATCH] ASoC: qcom: q6apm: handle failed SPF queries during startup
+
+The GPR callback is installed only after the service probe returns.
+Leave the readiness query to the existing PRM consumer and publish APM
+only after successful registration.
+
+A DSP still starting up can reply to GET_SPF_STATE with a basic error
+instead of a state response. Complete the wait on failure so PRM can
+defer probing without a five second timeout. A basic acknowledgement
+alone does not supply state. Do not interpret a previous state or a
+negative allocation error as readiness.
+
+--- a/sound/soc/qcom/qdsp6/q6apm.c
++++ b/sound/soc/qcom/qdsp6/q6apm.c
+@@ -149,15 +149,16 @@
+ 	if (IS_ERR(pkt))
+ 		return PTR_ERR(pkt);
+ 
+-	q6apm_send_cmd_sync(apm, pkt, APM_CMD_RSP_GET_SPF_STATE);
++	if (q6apm_send_cmd_sync(apm, pkt, APM_CMD_RSP_GET_SPF_STATE))
++		return 0;
+ 
+ 	return apm->state;
+ }
+ 
+ bool q6apm_is_adsp_ready(void)
+ {
+-	if (g_apm)
+-		return q6apm_get_apm_state(g_apm);
++	if (g_apm && READ_ONCE(g_apm->gdev->svc.callback))
++		return q6apm_get_apm_state(g_apm) > 0;
+ 
+ 	return false;
+ }
+@@ -904,9 +905,6 @@
+ 	idr_init(&apm->modules_idr);
+ 
+ 	dev_set_drvdata(dev, apm);
+-	g_apm = apm;
+-
+-	q6apm_get_apm_state(apm);
+ 
+ 	ret = snd_soc_register_component(dev, &q6apm_audio_component, NULL, 0);
+ 	if (ret < 0) {
+@@ -915,10 +913,18 @@
+ 	}
+ 
+ 	ret = of_platform_populate(dev->of_node, NULL, NULL, dev);
+-	if (ret)
++	if (ret) {
+ 		snd_soc_unregister_component(dev);
+-
+-	return ret;
++		return ret;
++	}
++
++	/*
++	 * APR installs the GPR response callback after probe returns.
++	 * Let the PRM consumer query SPF state when it needs the DSP.
++	 */
++	g_apm = apm;
++
++	return 0;
+ }
+ 
+ static void apm_remove(gpr_device_t *gdev)
+@@ -963,6 +969,14 @@
+ 		break;
+ 	case GPR_BASIC_RSP_RESULT:
+ 		switch (result->opcode) {
++		case APM_CMD_GET_SPF_STATE:
++			/* A failed query returns a basic response, not SPF state. */
++			if (!result->status)
++				break;
++			apm->result.opcode = result->opcode;
++			apm->result.status = result->status;
++			wake_up(&apm->wait);
++			break;
+ 		case APM_CMD_SHARED_MEM_MAP_REGIONS:
+ 		case APM_CMD_GRAPH_START:
+ 		case APM_CMD_GRAPH_OPEN:

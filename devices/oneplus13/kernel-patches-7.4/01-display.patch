@@ -1,0 +1,1512 @@
+--- a/drivers/gpu/drm/msm/Makefile
++++ b/drivers/gpu/drm/msm/Makefile
+@@ -71,6 +71,8 @@
+ 	disp/mdp5/mdp5_smp.o \
+ 
+ msm-display-$(CONFIG_DRM_MSM_DPU) += \
++	disp/dpu1/dpu_aa569_spr.o \
++	disp/dpu1/dpu_aa569_spr_runtime.o \
+ 	disp/dpu1/dpu_core_perf.o \
+ 	disp/dpu1/dpu_crtc.o \
+ 	disp/dpu1/dpu_encoder.o \
+--- a/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_12_0_sm8750.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_12_0_sm8750.h
+@@ -197,19 +197,19 @@
+ 	{
+ 		.name = "dspp_0", .id = DSPP_0,
+ 		.base = 0x54000, .len = 0x1800,
+-		.sblk = &sm8750_dspp_sblk,
++		.sblk = &sm8750_aa569_dspp_sblk[0],
+ 	}, {
+ 		.name = "dspp_1", .id = DSPP_1,
+ 		.base = 0x56000, .len = 0x1800,
+-		.sblk = &sm8750_dspp_sblk,
++		.sblk = &sm8750_aa569_dspp_sblk[1],
+ 	}, {
+ 		.name = "dspp_2", .id = DSPP_2,
+ 		.base = 0x58000, .len = 0x1800,
+-		.sblk = &sm8750_dspp_sblk,
++		.sblk = &sm8750_aa569_dspp_sblk[2],
+ 	}, {
+ 		.name = "dspp_3", .id = DSPP_3,
+ 		.base = 0x5a000, .len = 0x1800,
+-		.sblk = &sm8750_dspp_sblk,
++		.sblk = &sm8750_aa569_dspp_sblk[3],
+ 	},
+ };
+ 
+@@ -316,42 +316,42 @@
+ 	{
+ 		.name = "dce_0_0", .id = DSC_0,
+ 		.base = 0x80000, .len = 0x8,
+-		.features = BIT(DPU_DSC_NATIVE_42x_EN),
++		.features = BIT(DPU_DSC_NATIVE_42x_EN) | BIT(DPU_DSC_FULL_ICH_PREC),
+ 		.sblk = &sm8750_dsc_sblk_0,
+ 	}, {
+ 		.name = "dce_0_1", .id = DSC_1,
+ 		.base = 0x80000, .len = 0x8,
+-		.features = BIT(DPU_DSC_NATIVE_42x_EN),
++		.features = BIT(DPU_DSC_NATIVE_42x_EN) | BIT(DPU_DSC_FULL_ICH_PREC),
+ 		.sblk = &sm8750_dsc_sblk_1,
+ 	}, {
+ 		.name = "dce_1_0", .id = DSC_2,
+ 		.base = 0x81000, .len = 0x8,
+-		.features = BIT(DPU_DSC_NATIVE_42x_EN),
++		.features = BIT(DPU_DSC_NATIVE_42x_EN) | BIT(DPU_DSC_FULL_ICH_PREC),
+ 		.sblk = &sm8750_dsc_sblk_0,
+ 	}, {
+ 		.name = "dce_1_1", .id = DSC_3,
+ 		.base = 0x81000, .len = 0x8,
+-		.features = BIT(DPU_DSC_NATIVE_42x_EN),
++		.features = BIT(DPU_DSC_NATIVE_42x_EN) | BIT(DPU_DSC_FULL_ICH_PREC),
+ 		.sblk = &sm8750_dsc_sblk_1,
+ 	}, {
+ 		.name = "dce_2_0", .id = DSC_4,
+ 		.base = 0x82000, .len = 0x8,
+-		.features = BIT(DPU_DSC_NATIVE_42x_EN),
++		.features = BIT(DPU_DSC_NATIVE_42x_EN) | BIT(DPU_DSC_FULL_ICH_PREC),
+ 		.sblk = &sm8750_dsc_sblk_0,
+ 	}, {
+ 		.name = "dce_2_1", .id = DSC_5,
+ 		.base = 0x82000, .len = 0x8,
+-		.features = BIT(DPU_DSC_NATIVE_42x_EN),
++		.features = BIT(DPU_DSC_NATIVE_42x_EN) | BIT(DPU_DSC_FULL_ICH_PREC),
+ 		.sblk = &sm8750_dsc_sblk_1,
+ 	}, {
+ 		.name = "dce_3_0", .id = DSC_6,
+ 		.base = 0x83000, .len = 0x8,
+-		.features = BIT(DPU_DSC_NATIVE_42x_EN),
++		.features = BIT(DPU_DSC_NATIVE_42x_EN) | BIT(DPU_DSC_FULL_ICH_PREC),
+ 		.sblk = &sm8750_dsc_sblk_0,
+ 	}, {
+ 		.name = "dce_3_1", .id = DSC_7,
+ 		.base = 0x83000, .len = 0x8,
+-		.features = BIT(DPU_DSC_NATIVE_42x_EN),
++		.features = BIT(DPU_DSC_NATIVE_42x_EN) | BIT(DPU_DSC_FULL_ICH_PREC),
+ 		.sblk = &sm8750_dsc_sblk_1,
+ 	},
+ };
+@@ -485,7 +485,7 @@
+ 	.cwb = sm8650_cwb,
+ 	.intf_count = ARRAY_SIZE(sm8750_intf),
+ 	.intf = sm8750_intf,
+-	.vbif = &sm8650_vbif,
++	.vbif = &sm8750_vbif,
+ 	.perf = &sm8750_perf_data,
+ };
+ 
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
+@@ -208,7 +208,7 @@
+ 	const struct drm_display_mode *mode = &state->adjusted_mode;
+ 	struct dpu_core_perf_params next = { .max_per_pipe_ib = cfg->min_dram_ib };
+ 	struct drm_plane *plane;
+-	struct drm_plane_state *pstate;
++	const struct drm_plane_state *pstate;
+ 	u64 bw, clock, product;
+ 	u32 remainder;
+ 	unsigned int num_lm = dpu_crtc_get_num_lm(state);
+@@ -533,11 +533,7 @@
+ 
+ 		trace_dpu_core_perf_update_clk(kms->dev, !crtc->enabled, clk_rate);
+ 
+-		/* If we're going offline, PM callbacks will disable the clocks instead */
+-		if (!clk_rate)
+-			return 0;
+-
+-		clk_rate = min(clk_rate, kms->perf.max_core_clk_rate);
++		clk_rate = min(clk_rate, kms->perf.max_opp_clk_rate);
+ 		ret = dev_pm_opp_set_rate(&kms->pdev->dev, clk_rate);
+ 		if (ret) {
+ 			DPU_ERROR("failed to set core clock rate %llu\n", clk_rate);
+@@ -646,13 +642,25 @@
+  * @perf: Pointer to core performance context
+  * @perf_cfg: Pointer to platform performance configuration
+  * @max_core_clk_rate: Maximum core clock rate
++ * @max_opp_clk_rate: Highest core clock rate of the OPP table, 0 if none
+  */
+ int dpu_core_perf_init(struct dpu_core_perf *perf,
+ 		const struct dpu_perf_cfg *perf_cfg,
+-		unsigned long max_core_clk_rate)
++		unsigned long max_core_clk_rate,
++		unsigned long max_opp_clk_rate)
+ {
+ 	perf->perf_cfg = perf_cfg;
+ 	perf->max_core_clk_rate = max_core_clk_rate;
+-
+-	return 0;
+-}
++	/*
++	 * dev_pm_opp_set_rate() fails with -ERANGE for a rate above the
++	 * highest OPP and leaves the performance vote as it was: none at
++	 * all once the CRTC has been disabled. The clock may round to rates
++	 * no OPP covers, so never request more than the table allows.
++	 */
++	perf->max_opp_clk_rate = max_core_clk_rate;
++	if (max_opp_clk_rate)
++		perf->max_opp_clk_rate = min(perf->max_opp_clk_rate,
++					     (u64)max_opp_clk_rate);
++
++	return 0;
++}
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.h
+@@ -37,6 +37,8 @@
+  * @perf_cfg: Platform-specific performance configuration
+  * @core_clk_rate: current core clock rate
+  * @max_core_clk_rate: maximum allowable core clock rate
++ * @max_opp_clk_rate: highest core clock rate that can be requested, i.e. the
++ *	highest OPP, never above @max_core_clk_rate
+  * @perf_tune: debug control for performance tuning
+  * @enable_bw_release: debug control for bandwidth release
+  * @fix_core_clk_rate: fixed core clock request in Hz used in mode 2
+@@ -47,6 +49,7 @@
+ 	const struct dpu_perf_cfg *perf_cfg;
+ 	u64 core_clk_rate;
+ 	u64 max_core_clk_rate;
++	u64 max_opp_clk_rate;
+ 	struct dpu_core_perf_tune perf_tune;
+ 	u32 enable_bw_release;
+ 	u64 fix_core_clk_rate;
+@@ -67,7 +70,8 @@
+ 
+ int dpu_core_perf_init(struct dpu_core_perf *perf,
+ 		const struct dpu_perf_cfg *perf_cfg,
+-		unsigned long max_core_clk_rate);
++		unsigned long max_core_clk_rate,
++		unsigned long max_opp_clk_rate);
+ 
+ struct dpu_kms;
+ 
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+@@ -24,6 +24,7 @@
+ #include <drm/drm_self_refresh_helper.h>
+ 
+ #include "dpu_kms.h"
++#include "dpu_aa569_spr_runtime.h"
+ #include "dpu_hw_lm.h"
+ #include "dpu_hw_ctl.h"
+ #include "dpu_hw_dspp.h"
+@@ -856,7 +857,10 @@
+ 	int i;
+ 
+ 
+-	if (!state->color_mgmt_changed && !drm_atomic_crtc_needs_modeset(state))
++	bool color_changed = state->color_mgmt_changed || drm_atomic_crtc_needs_modeset(state);
++	bool spr = _dpu_crtc_get_kms(crtc)->aa569_spr != NULL;
++
++	if (!color_changed && !spr)
+ 		return;
+ 
+ 	for (i = 0; i < cstate->num_mixers; i++) {
+@@ -864,6 +868,14 @@
+ 		dspp = mixer[i].hw_dspp;
+ 
+ 		if (!dspp)
++			continue;
++
++		/* Re-arm after power loss even when CTM/gamma did not change.
++		 * No SPR coefficients are rewritten on a live atomic update.
++		 */
++		if (spr)
++			ctl->ops.update_pending_flush_dspp(ctl, dspp->idx, DPU_DSPP_SPR);
++		if (!color_changed)
+ 			continue;
+ 
+ 		if (dspp->ops.setup_pcc) {
+@@ -1423,7 +1435,7 @@
+ 	else
+ 		topology.num_lm = 1;
+ 
+-	if (crtc_state->ctm || crtc_state->gamma_lut)
++	if (crtc_state->ctm || crtc_state->gamma_lut || dpu_kms->aa569_spr)
+ 		topology.num_dspp = topology.num_lm;
+ 
+ 	return topology;
+@@ -1475,6 +1487,11 @@
+ 						 DPU_HW_BLK_DSPP, hw_dspp,
+ 						 ARRAY_SIZE(hw_dspp));
+ 
++	if (dpu_kms->aa569_spr &&
++	    (num_lm != 2 || num_dspp != 2 || topology.num_dsc != 2 ||
++	     topology.num_intf != 1 || topology.cwb_enabled))
++		return -EINVAL;
++
+ 	for (i = 0; i < num_lm; i++) {
+ 		int ctl_idx = (i < num_ctl) ? i : (num_ctl-1);
+ 
+@@ -1533,6 +1550,10 @@
+ 	int rc = 0;
+ 
+ 	bool needs_dirtyfb = dpu_crtc_needs_dirtyfb(crtc_state);
++
++	rc = dpu_aa569_spr_check(crtc, crtc_state);
++	if (rc)
++		return rc;
+ 
+ 	/* don't reallocate resources if only ACTIVE has beeen changed */
+ 	if (crtc_state->mode_changed || crtc_state->connectors_changed ||
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -17,6 +17,7 @@
+ #include <drm/drm_file.h>
+ #include <drm/drm_probe_helper.h>
+ #include <drm/drm_framebuffer.h>
++#include <drm/display/drm_dsc_helper.h>
+ 
+ #include "msm_drv.h"
+ #include "dpu_kms.h"
+@@ -653,6 +654,33 @@
+ 	return NULL;
+ }
+ 
++bool dpu_encoder_spr_quiescent(struct drm_encoder *drm_enc)
++{
++	struct dpu_encoder_virt *enc = to_dpu_encoder_virt(drm_enc);
++
++	if (READ_ONCE(enc->frame_busy_mask[0]) ||
++	    atomic_read(&enc->frame_done_timeout_cnt))
++		return false;
++	return !READ_ONCE(enc->enabled) ||
++		(enc->disp_info.intf_type == INTF_DSI && enc->disp_info.is_cmd_mode);
++}
++
++bool dpu_encoder_aa569_format(struct drm_encoder *drm_enc)
++{
++	struct dpu_encoder_virt *enc = to_dpu_encoder_virt(drm_enc);
++	struct drm_dsc_config *dsc;
++
++	if (enc->disp_info.intf_type != INTF_DSI || !enc->disp_info.is_cmd_mode ||
++	    enc->disp_info.num_of_h_tiles != 1 || enc->disp_info.h_tile_instance[0] != 0)
++		return false;
++	dsc = dpu_encoder_get_dsc_config(drm_enc);
++	return dsc && dsc->native_422 && !dsc->native_420 && !dsc->convert_rgb &&
++		dsc->dsc_version_major == 1 && dsc->dsc_version_minor == 2 &&
++		dsc->bits_per_component == 10 && dsc->bits_per_pixel == 128 &&
++		dsc->pic_width == 1440 && dsc->pic_height == 3168 &&
++		dsc->slice_width == 720 && dsc->slice_height == 22;
++}
++
+ void dpu_encoder_update_topology(struct drm_encoder *drm_enc,
+ 				 struct msm_display_topology *topology,
+ 				 struct drm_atomic_commit *state,
+@@ -1272,6 +1300,28 @@
+ 	}
+ }
+ 
++/*
++ * Four latency lines per pingpong, as in the SM8750 vendor catalog.
++ * The callback exists only on hardware where offset 0x1c is a PPB FIFO size,
++ * not the legacy tear-check start position. Called on enable and PM restore.
++ */
++static void dpu_encoder_update_ppb_size(struct dpu_encoder_virt *dpu_enc,
++				      const struct drm_display_mode *mode)
++{
++	u32 count = 0, pixels;
++	int i;
++
++	for (i = 0; i < MAX_CHANNELS_PER_ENC; i++)
++		if (dpu_enc->hw_pp[i])
++			count++;
++	if (!count)
++		return;
++	pixels = mult_frac(mode->hdisplay, 4, count);
++	for (i = 0; i < MAX_CHANNELS_PER_ENC; i++)
++		if (dpu_enc->hw_pp[i] && dpu_enc->hw_pp[i]->ops.setup_ppb_fifo_size)
++			dpu_enc->hw_pp[i]->ops.setup_ppb_fifo_size(dpu_enc->hw_pp[i], pixels);
++}
++
+ static void _dpu_encoder_virt_enable_helper(struct drm_encoder *drm_enc)
+ {
+ 	struct dpu_encoder_virt *dpu_enc = NULL;
+@@ -1288,6 +1338,9 @@
+ 		return;
+ 	}
+ 
++
++	if (drm_enc->crtc && drm_enc->crtc->state)
++		dpu_encoder_update_ppb_size(dpu_enc, &drm_enc->crtc->state->adjusted_mode);
+ 
+ 	if (dpu_enc->disp_info.intf_type == INTF_DP &&
+ 		dpu_enc->cur_master->hw_mdptop &&
+@@ -1985,6 +2038,68 @@
+ 	return DIV_ROUND_UP(total_pixels, dsc->slice_width);
+ }
+ 
++/*
++ * Initial line count for the DSC 1.2 core (DPU >= 7.x), following the
++ * downstream DCE derivation for that core: fixed RTL parameters of 10 bpc
++ * max, a 64-bit output buffer data path and a 28-cycle pipeline, plus the
++ * extra budget the core needs when an encoder carries two soft slices or
++ * runs in DSC merge (multiplex) mode. The pre-7.x formula above underbudgets
++ * the 1.2 core's output buffer for those cases (2 vs 3 lines for a pair of
++ * 848 px slices at 8 bpp).
++ */
++static u32
++dpu_encoder_dsc_initial_line_calc_1_2(struct drm_dsc_config *dsc,
++				      u32 enc_ip_width, u32 common_mode)
++{
++	const u32 rtl_max_bpc = 10, rtl_output_data_width = 64;
++	const u32 pipeline_latency = 28;
++	u32 bpp = drm_dsc_get_bpp_int(dsc);
++	u32 container_width = dsc->slice_width;
++	u32 num_active_ss = enc_ip_width / dsc->slice_width;
++	u32 max_muxword_size, max_se_size, max_ssm_delay, mux_word_size;
++	u32 input_ssm_out_latency, ob_data_width, obuf_latency;
++	u32 base_hs_latency, chunk_bits, output_rate_extra_budget_bits;
++	u32 multi_hs_extra_budget_bits, multi_hs_extra_latency;
++	bool multi_hs_c, multi_hs_d;
++
++	/* MSM stores physical bpp; native422 operates on two-pixel groups. */
++	if (dsc->native_422) {
++		bpp *= 2;
++		container_width /= 2;
++	}
++
++	max_muxword_size = (rtl_max_bpc >= 12) ? 64 : 48;
++	max_se_size = 4 * (rtl_max_bpc + 1);
++	max_ssm_delay = max_se_size + max_muxword_size - 1;
++	mux_word_size = (dsc->bits_per_component >= 12) ? 64 : 48;
++
++	input_ssm_out_latency = pipeline_latency +
++				3 * (max_ssm_delay + 2) * num_active_ss;
++	ob_data_width = (rtl_output_data_width >= max_muxword_size) ?
++			rtl_output_data_width : 2 * rtl_output_data_width;
++	if (dsc->native_422)
++		ob_data_width = (rtl_output_data_width >= 2 * max_muxword_size) ?
++			rtl_output_data_width : 2 * rtl_output_data_width;
++	obuf_latency = DIV_ROUND_UP(9 * ob_data_width + mux_word_size, bpp) + 1;
++	base_hs_latency = dsc->initial_xmit_delay + input_ssm_out_latency +
++			  obuf_latency;
++
++	chunk_bits = 8 * dsc->slice_chunk_size;
++	output_rate_extra_budget_bits = ((ob_data_width - bpp) * chunk_bits) >>
++					((ob_data_width == 128) ? 7 : 6);
++	multi_hs_c = (common_mode & DSC_MODE_SPLIT_PANEL) &&
++		     (common_mode & DSC_MODE_MULTIPLEX);
++	multi_hs_d = num_active_ss > 1 && ob_data_width > bpp;
++	if (multi_hs_c || multi_hs_d)
++		multi_hs_extra_budget_bits = chunk_bits;
++	else
++		multi_hs_extra_budget_bits = output_rate_extra_budget_bits;
++	multi_hs_extra_latency = DIV_ROUND_UP(multi_hs_extra_budget_bits, bpp);
++
++	return DIV_ROUND_UP(base_hs_latency + multi_hs_extra_latency,
++			    container_width);
++}
++
+ static void dpu_encoder_dsc_pipe_cfg(struct dpu_hw_ctl *ctl,
+ 				     struct dpu_hw_dsc *hw_dsc,
+ 				     struct dpu_hw_pingpong *hw_pp,
+@@ -2014,6 +2129,8 @@
+ static void dpu_encoder_prep_dsc(struct dpu_encoder_virt *dpu_enc,
+ 				 struct drm_dsc_config *dsc)
+ {
++	struct msm_drm_private *priv = dpu_enc->base.dev->dev_private;
++	struct dpu_kms *dpu_kms = to_dpu_kms(priv->kms);
+ 	struct dpu_encoder_phys *enc_master = dpu_enc->cur_master;
+ 	struct dpu_hw_ctl *ctl = enc_master->hw_ctl;
+ 	struct dpu_hw_dsc *hw_dsc[MAX_CHANNELS_PER_ENC];
+@@ -2050,7 +2167,11 @@
+ 	intf_ip_w = this_frame_slices * dsc->slice_width;
+ 
+ 	enc_ip_w = intf_ip_w / num_dsc;
+-	initial_lines = dpu_encoder_dsc_initial_line_calc(dsc, enc_ip_w);
++	if (dpu_kms->catalog->mdss_ver->core_major_ver >= 7)
++		initial_lines = dpu_encoder_dsc_initial_line_calc_1_2(dsc, enc_ip_w,
++								      dsc_common_mode);
++	else
++		initial_lines = dpu_encoder_dsc_initial_line_calc(dsc, enc_ip_w);
+ 
+ 	for (i = 0; i < num_dsc; i++)
+ 		dpu_encoder_dsc_pipe_cfg(ctl, hw_dsc[i], hw_pp[i],
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h
+@@ -98,4 +98,6 @@
+ bool dpu_encoder_is_valid_for_commit(struct drm_encoder *drm_enc);
+ 
+ void dpu_encoder_start_frame_done_timer(struct drm_encoder *drm_enc);
++bool dpu_encoder_spr_quiescent(struct drm_encoder *drm_enc);
++bool dpu_encoder_aa569_format(struct drm_encoder *drm_enc);
+ #endif /* __DPU_ENCODER_H__ */
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.c
+@@ -432,6 +432,33 @@
+ 		.len = 0x40, .version = 0x10008},
+ };
+ 
++static const struct dpu_dspp_sub_blks sm8750_aa569_dspp_sblk[] = {
++	{
++		.pcc = {.name = "pcc", .base = 0x1700,
++			.len = 0x90, .version = 0x60000},
++		.spr = {.name = "spr", .base = 0x15400,
++			.len = 0x200, .version = 0x20000},
++	},
++	{
++		.pcc = {.name = "pcc", .base = 0x1700,
++			.len = 0x90, .version = 0x60000},
++		.spr = {.name = "spr", .base = 0x14400,
++			.len = 0x200, .version = 0x20000},
++	},
++	{
++		.pcc = {.name = "pcc", .base = 0x1700,
++			.len = 0x90, .version = 0x60000},
++		.spr = {.name = "spr", .base = 0x13400,
++			.len = 0x200, .version = 0x20000},
++	},
++	{
++		.pcc = {.name = "pcc", .base = 0x1700,
++			.len = 0x90, .version = 0x60000},
++		.spr = {.name = "spr", .base = 0x12400,
++			.len = 0x200, .version = 0x20000},
++	}
++};
++
+ /*************************************************************
+  * PINGPONG sub blocks config
+  *************************************************************/
+@@ -643,6 +670,23 @@
+ static const struct dpu_vbif_cfg sm8650_vbif = {
+ 	.len = 0x1074,
+ 	.features = BIT(DPU_VBIF_QOS_REMAP),
++	.xin_halt_timeout = 0x4000,
++	.qos_rp_remap_size = 0x40,
++	.qos_rt_tbl = {
++		.npriority_lvl = ARRAY_SIZE(sm8650_rt_pri_lvl),
++		.priority_lvl = sm8650_rt_pri_lvl,
++		},
++	.qos_nrt_tbl = {
++		.npriority_lvl = ARRAY_SIZE(sdm845_nrt_pri_lvl),
++		.priority_lvl = sdm845_nrt_pri_lvl,
++		},
++	.memtype_count = 16,
++	.memtype = {3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3},
++};
++
++static const struct dpu_vbif_cfg sm8750_vbif = {
++	.len = 0x1074,
++	.features = BIT(DPU_VBIF_QOS_REMAP) | BIT(DPU_VBIF_AXI_HALT),
+ 	.xin_halt_timeout = 0x4000,
+ 	.qos_rp_remap_size = 0x40,
+ 	.qos_rt_tbl = {
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.h
+@@ -78,10 +78,12 @@
+  * DSPP sub-blocks
+  * @DPU_DSPP_PCC             Panel color correction block
+  * @DPU_DSPP_GC              Gamma correction block
++ * @DPU_DSPP_SPR             Subpixel rendering block
+  */
+ enum {
+ 	DPU_DSPP_PCC = 0x1,
+ 	DPU_DSPP_GC,
++	DPU_DSPP_SPR,
+ 	DPU_DSPP_MAX
+ };
+ 
+@@ -132,21 +134,25 @@
+  * VBIF sub-blocks and features
+  * @DPU_VBIF_QOS_OTLIM        VBIF supports OT Limit
+  * @DPU_VBIF_QOS_REMAP        VBIF supports QoS priority remap
++ * @DPU_VBIF_AXI_HALT         VBIF AXI ports are halted before power collapse
+  * @DPU_VBIF_MAX              maximum value
+  */
+ enum {
+ 	DPU_VBIF_QOS_OTLIM = 0x1,
+ 	DPU_VBIF_QOS_REMAP,
++	DPU_VBIF_AXI_HALT,
+ 	DPU_VBIF_MAX
+ };
+ 
+ /**
+  * DSC sub-blocks/features
+  * @DPU_DSC_NATIVE_42x_EN     Supports NATIVE_422_EN and NATIVE_420_EN encoding
++ * @DPU_DSC_FULL_ICH_PREC     Full ICH precision for high-bpc input
+  * @DPU_DSC_MAX
+  */
+ enum {
+ 	DPU_DSC_NATIVE_42x_EN = 0x1,
++	DPU_DSC_FULL_ICH_PREC,
+ 	DPU_DSC_MAX
+ };
+ 
+@@ -331,10 +337,12 @@
+  * struct dpu_dspp_sub_blks: Information of DSPP block
+  * @pcc: pixel color correction block
+  * @gc: gamma correction block
++ * @spr: subpixel rendering block
+  */
+ struct dpu_dspp_sub_blks {
+ 	struct dpu_pp_blk pcc;
+ 	struct dpu_pp_blk gc;
++	struct dpu_pp_blk spr;
+ };
+ 
+ struct dpu_pingpong_sub_blks {
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c
+@@ -393,7 +393,7 @@
+ static void dpu_hw_ctl_update_pending_flush_dspp_sub_blocks(
+ 	struct dpu_hw_ctl *ctx,	enum dpu_dspp dspp, u32 dspp_sub_blk)
+ {
+-	if (dspp >= DSPP_MAX)
++	if (dspp < DSPP_0 || dspp >= DSPP_MAX)
+ 		return;
+ 
+ 	switch (dspp_sub_blk) {
+@@ -402,6 +402,9 @@
+ 		break;
+ 	case DPU_DSPP_GC:
+ 		ctx->pending_dspp_flush_mask[dspp - DSPP_0] |= BIT(5);
++		break;
++	case DPU_DSPP_SPR:
++		ctx->pending_dspp_flush_mask[dspp - DSPP_0] |= BIT(8);
+ 		break;
+ 	default:
+ 		return;
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dsc_1_2.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dsc_1_2.c
+@@ -55,6 +55,8 @@
+ /* DPU_DSC_CTL register offsets */
+ #define DSC_CTL                    0x00
+ #define DSC_CFG                    0x04
++#define DSC_4HS_MERGE_EN           0x10
++#define DSC_4HS_MERGE_CFG          0x14
+ #define DSC_DATA_IN_SWAP           0x08
+ #define DSC_CLK_CTRL               0x0C
+ 
+@@ -123,6 +125,11 @@
+ 		data |= BIT(9);
+ 
+ 	data |= (_dsc_calc_output_buf_max_addr(hw_dsc, num_active_slice_per_enc) << 18);
++
++	/* Vendor DPU >= 10 enables full ICH precision for >8bpc input. */
++	if ((hw_dsc->caps->features & BIT(DPU_DSC_FULL_ICH_PREC)) &&
++	    dsc->bits_per_component > 8)
++		data |= BIT(12);
+ 
+ 	DPU_REG_WRITE(hw, sblk->enc.base + ENC_DF_CTRL, data);
+ 
+@@ -232,10 +239,22 @@
+ 		data |= BIT(12);
+ 	if (mode & DSC_MODE_MULTIPLEX)
+ 		data |= BIT(13);
+-	if (!(mode & DSC_MODE_VIDEO))
++	/* Modern native422 wrappers use the dedicated 4HS merge registers. */
++	if (!(mode & DSC_MODE_VIDEO) &&
++	    !(dsc->native_422 && sblk->ctl.len >= 0x18))
+ 		data |= BIT(17);
+ 
+ 	DPU_REG_WRITE(hw, sblk->ctl.base + DSC_CFG, data);
++
++	/*
++	 * 4HS merge (four encoders into one interface) is not supported here;
++	 * clear its configuration explicitly rather than inheriting whatever
++	 * the bootloader left in the block.
++	 */
++	if (sblk->ctl.len >= 0x18) {
++		DPU_REG_WRITE(hw, sblk->ctl.base + DSC_4HS_MERGE_CFG, 0);
++		DPU_REG_WRITE(hw, sblk->ctl.base + DSC_4HS_MERGE_EN, 0);
++	}
+ }
+ 
+ static void dpu_hw_dsc_config_thresh_1_2(struct dpu_hw_dsc *hw_dsc,
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_pingpong.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_pingpong.c
+@@ -21,6 +21,7 @@
+ #define PP_INT_COUNT_VAL                0x014
+ #define PP_SYNC_THRESH                  0x018
+ #define PP_START_POS                    0x01C
++#define PP_PPB_FIFO_SIZE                0x01C
+ #define PP_RD_PTR_IRQ                   0x020
+ #define PP_WR_PTR_IRQ                   0x024
+ #define PP_OUT_LINE_COUNT               0x028
+@@ -281,6 +282,11 @@
+ 	data |= BIT(18); /* endian flip */
+ 	DPU_REG_WRITE(pp_c, PP_DCE_DATA_OUT_SWAP, data);
+ 	return 0;
++}
++
++static void dpu_hw_pp_setup_ppb_fifo_size(struct dpu_hw_pingpong *pp, u32 pixels)
++{
++	DPU_REG_WRITE(&pp->hw, PP_PPB_FIFO_SIZE, (pixels / 4) & 0xfff);
+ }
+ 
+ /**
+@@ -325,6 +331,9 @@
+ 		c->ops.disable_dsc = dpu_hw_pp_dsc_disable;
+ 	}
+ 
++	if (mdss_rev->core_major_ver >= 12)
++		c->ops.setup_ppb_fifo_size = dpu_hw_pp_setup_ppb_fifo_size;
++
+ 	if (mdss_rev->core_major_ver >= 3)
+ 		c->ops.setup_dither = dpu_hw_pp_setup_dither;
+ 
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_pingpong.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_pingpong.h
+@@ -91,6 +91,9 @@
+ 	 * @setup_dsc: Setup DSC
+ 	 */
+ 	int (*setup_dsc)(struct dpu_hw_pingpong *pp);
++
++	/** @setup_ppb_fifo_size: Set latency FIFO size, DPU12+ only. */
++	void (*setup_ppb_fifo_size)(struct dpu_hw_pingpong *pp, u32 pixels);
+ };
+ 
+ struct dpu_hw_merge_3d;
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_vbif.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_vbif.c
+@@ -2,6 +2,8 @@
+ /* Copyright (c) 2015-2018, The Linux Foundation. All rights reserved.
+  */
+ 
++#include <linux/iopoll.h>
++
+ #include <drm/drm_managed.h>
+ 
+ #include "dpu_hwio.h"
+@@ -9,6 +11,7 @@
+ #include "dpu_hw_vbif.h"
+ 
+ #define VBIF_VERSION			0x0000
++#define VBIF_CLKON			0x0004
+ #define VBIF_CLK_FORCE_CTRL0		0x0008
+ #define VBIF_CLK_FORCE_CTRL1		0x000C
+ #define VBIF_QOS_REMAP_00		0x0020
+@@ -31,8 +34,19 @@
+ #define VBIF_XIN_CLR_ERR		0x019C
+ #define VBIF_XIN_HALT_CTRL0		0x0200
+ #define VBIF_XIN_HALT_CTRL1		0x0204
++#define VBIF_AXI_HALT_CTRL0		0x0208
++#define VBIF_AXI_HALT_CTRL1		0x020C
+ #define VBIF_XINL_QOS_RP_REMAP_000	0x0550
+ #define VBIF_XINL_QOS_LVL_REMAP_000(vbif)	(VBIF_XINL_QOS_RP_REMAP_000 + (vbif)->cap->qos_rp_remap_size)
++
++#define VBIF_CLKON_FORCE_ON		BIT(0)
++#define VBIF_AXI_HALT_REQ		BIT(0)
++#define VBIF_AXI_HALT_ACK		BIT(0)
++#define VBIF_AXI_PORT0_IDLE		BIT(4)
++#define VBIF_AXI_PORT1_IDLE		BIT(5)
++
++#define VBIF_AXI_HALT_POLL_US		100
++#define VBIF_AXI_HALT_TIMEOUT_US	4000
+ 
+ static void dpu_hw_clear_errors(struct dpu_hw_vbif *vbif,
+ 		u32 *pnd_errors, u32 *src_errors)
+@@ -154,6 +168,40 @@
+ 	return (reg_val & BIT(xin_id)) ? true : false;
+ }
+ 
++static void dpu_hw_set_axi_halt(struct dpu_hw_vbif *vbif, bool enable)
++{
++	struct dpu_hw_blk_reg_map *c = &vbif->hw;
++	u32 clkon;
++
++	clkon = DPU_REG_READ(c, VBIF_CLKON);
++
++	if (enable) {
++		DPU_REG_WRITE(c, VBIF_CLKON, clkon | VBIF_CLKON_FORCE_ON);
++		DPU_REG_WRITE(c, VBIF_AXI_HALT_CTRL0, VBIF_AXI_HALT_REQ);
++		/* the request has to reach the VBIF before it is polled for */
++		wmb();
++	} else {
++		DPU_REG_WRITE(c, VBIF_AXI_HALT_CTRL0, 0);
++		DPU_REG_WRITE(c, VBIF_CLKON, clkon & ~VBIF_CLKON_FORCE_ON);
++	}
++}
++
++static int dpu_hw_get_axi_halt_status(struct dpu_hw_vbif *vbif)
++{
++	struct dpu_hw_blk_reg_map *c = &vbif->hw;
++	u32 status;
++	int ret;
++
++	ret = readl_poll_timeout(c->blk_addr + VBIF_AXI_HALT_CTRL1, status,
++				 status & VBIF_AXI_HALT_ACK,
++				 VBIF_AXI_HALT_POLL_US,
++				 VBIF_AXI_HALT_TIMEOUT_US);
++	if (ret && (status & (VBIF_AXI_PORT0_IDLE | VBIF_AXI_PORT1_IDLE)))
++		ret = 0;
++
++	return ret;
++}
++
+ static void dpu_hw_set_qos_remap(struct dpu_hw_vbif *vbif,
+ 		u32 xin_id, u32 level, u32 remap_level)
+ {
+@@ -206,6 +254,10 @@
+ 	ops->get_limit_conf = dpu_hw_get_limit_conf;
+ 	ops->set_halt_ctrl = dpu_hw_set_halt_ctrl;
+ 	ops->get_halt_ctrl = dpu_hw_get_halt_ctrl;
++	if (test_bit(DPU_VBIF_AXI_HALT, &cap)) {
++		ops->set_axi_halt = dpu_hw_set_axi_halt;
++		ops->get_axi_halt_status = dpu_hw_get_axi_halt_status;
++	}
+ 	if (test_bit(DPU_VBIF_QOS_REMAP, &cap))
+ 		ops->set_qos_remap = dpu_hw_set_qos_remap;
+ 	ops->set_mem_type = dpu_hw_set_mem_type;
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_vbif.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_vbif.h
+@@ -55,6 +55,29 @@
+ 			u32 xin_id);
+ 
+ 	/**
++	 * @set_axi_halt: request or release the halt of the AXI ports
++	 * @vbif: vbif context driver
++	 * @enable: true to request the halt, false to release it
++	 *
++	 * This halts the VBIF towards the bus as a whole, unlike
++	 * @set_halt_ctrl which halts a single client.  The VBIF clock is
++	 * forced on while the halt is requested and handed back to hardware
++	 * control when it is released.
++	 */
++	void (*set_axi_halt)(struct dpu_hw_vbif *vbif, bool enable);
++
++	/**
++	 * @get_axi_halt_status: wait for the AXI ports to halt
++	 * @vbif: vbif context driver
++	 *
++	 * Polls for the acknowledgment of a halt requested through
++	 * @set_axi_halt.  AXI ports that report idle when the wait runs out
++	 * count as halted, since they have nothing left in flight.
++	 * Returns: 0 if the AXI ports are halted, -ETIMEDOUT otherwise
++	 */
++	int (*get_axi_halt_status)(struct dpu_hw_vbif *vbif);
++
++	/**
+ 	 * @set_qos_remap: set QoS priority remap
+ 	 * @vbif: vbif context driver
+ 	 * @xin_id: client interface identifier
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+@@ -33,6 +33,7 @@
+ #include "dpu_formats.h"
+ #include "dpu_hw_vbif.h"
+ #include "dpu_kms.h"
++#include "dpu_aa569_spr_runtime.h"
+ #include "dpu_plane.h"
+ #include "dpu_vbif.h"
+ #include "dpu_writeback.h"
+@@ -897,6 +898,7 @@
+ 
+ 	dpu_kms_global_obj_fini(dpu_kms);
+ 
++	dpu_kms->aa569_spr = NULL;
+ 	dpu_kms->catalog = NULL;
+ 
+ 	dpu_kms->hw_mdp = NULL;
+@@ -1133,6 +1135,20 @@
+ 	return clk_get_rate(clk);
+ }
+ 
++static unsigned long dpu_kms_get_max_opp_rate(struct device *dev)
++{
++	unsigned long rate = ULONG_MAX;
++	struct dev_pm_opp *opp;
++
++	opp = dev_pm_opp_find_freq_floor(dev, &rate);
++	if (IS_ERR(opp))
++		return 0;
++
++	dev_pm_opp_put(opp);
++
++	return rate;
++}
++
+ #define	DPU_PERF_DEFAULT_MAX_CORE_CLK_RATE	412500000
+ 
+ static int dpu_kms_hw_init(struct msm_kms *kms)
+@@ -1226,14 +1242,33 @@
+ 
+ 	dpu_kms->hw_vbif = hw;
+ 
+-	/* TODO: use the same max_freq as in dpu_kms_hw_init */
+-	max_core_clk_rate = dpu_kms_get_clk_rate(dpu_kms, "core");
++	/*
++	 * The ceiling must reflect the clock hardware's capability, not the
++	 * rate the bootloader happened to leave behind: a low splash-screen
++	 * rate would otherwise reject modes the pipeline can sustain.
++	 */
++	max_core_clk_rate = 0;
++	{
++		struct clk *core_clk = msm_clk_bulk_get_clock(dpu_kms->clocks,
++							      dpu_kms->num_clocks,
++							      "core");
++		if (core_clk) {
++			long rate = clk_round_rate(core_clk, ULONG_MAX);
++
++			if (rate > 0)
++				max_core_clk_rate = rate;
++		}
++	}
+ 	if (!max_core_clk_rate) {
+-		DPU_DEBUG("max core clk rate not determined, using default\n");
+-		max_core_clk_rate = DPU_PERF_DEFAULT_MAX_CORE_CLK_RATE;
+-	}
+-
+-	rc = dpu_core_perf_init(&dpu_kms->perf, dpu_kms->catalog->perf, max_core_clk_rate);
++		max_core_clk_rate = dpu_kms_get_clk_rate(dpu_kms, "core");
++		if (!max_core_clk_rate) {
++			DPU_DEBUG("max core clk rate not determined, using default\n");
++			max_core_clk_rate = DPU_PERF_DEFAULT_MAX_CORE_CLK_RATE;
++		}
++	}
++
++	rc = dpu_core_perf_init(&dpu_kms->perf, dpu_kms->catalog->perf, max_core_clk_rate,
++				dpu_kms_get_max_opp_rate(&dpu_kms->pdev->dev));
+ 	if (rc) {
+ 		DPU_ERROR("failed to init perf %d\n", rc);
+ 		goto err_pm_put;
+@@ -1257,6 +1292,13 @@
+ 		goto err_pm_put;
+ 	}
+ 
++	rc = dpu_aa569_spr_load(dpu_kms);
++	if (rc)
++		goto err_pm_put;
++	rc = dpu_aa569_spr_restore(dpu_kms);
++	if (rc)
++		goto err_pm_put;
++
+ 	dev->mode_config.min_width = 0;
+ 	dev->mode_config.min_height = 0;
+ 
+@@ -1423,11 +1465,15 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	return msm_drv_probe(&pdev->dev, dpu_kms_init, &dpu_kms->base);
++	ret = msm_drv_probe(&pdev->dev, dpu_kms_init, &dpu_kms->base);
++	if (!ret)
++		pm_vt_switch_required(&pdev->dev, false);
++	return ret;
+ }
+ 
+ static void dpu_dev_remove(struct platform_device *pdev)
+ {
++	pm_vt_switch_unregister(&pdev->dev);
+ 	component_master_del(&pdev->dev, &msm_drm_ops);
+ }
+ 
+@@ -1438,12 +1484,62 @@
+ 	struct msm_drm_private *priv = platform_get_drvdata(pdev);
+ 	struct dpu_kms *dpu_kms = to_dpu_kms(priv->kms);
+ 
++	int ret = dpu_aa569_spr_suspend(dpu_kms);
++
++	if (ret)
++		return ret;
++	dpu_kms->aa569_spr_clocks_on = false;
++
++	/*
++	 * The MDSS power domain may collapse as soon as the clocks are gone;
++	 * halt the VBIF AXI ports first where the hardware asks for it.
++	 */
++	dpu_vbif_axi_halt_request(dpu_kms);
++
+ 	clk_bulk_disable_unprepare(dpu_kms->num_clocks, dpu_kms->clocks);
+ 
+ 	for (i = 0; i < dpu_kms->num_paths; i++)
+ 		icc_set_bw(dpu_kms->path[i], 0, 0);
+ 
+ 	return 0;
++}
++
++/*
++ * Disabling the last CRTC drops the core clock's performance vote through
++ * dev_pm_opp_set_rate(dev, 0), and the power domain restores exactly that
++ * on runtime resume. The clock keeps its rate though, and runs at it as
++ * soon as it is enabled below, well before the first CRTC update votes
++ * again. Put the vote for that rate back before the clock is enabled.
++ */
++static int dpu_kms_restore_core_clk_vote(struct dpu_kms *dpu_kms)
++{
++	struct clk *core_clk;
++	unsigned long rate;
++	int ret;
++
++	/*
++	 * The resume in dpu_kms_hw_init() comes before the perf limits are
++	 * known, but after dpu_kms_init() voted for the highest OPP.
++	 */
++	if (!dpu_kms->perf.max_opp_clk_rate)
++		return 0;
++
++	core_clk = msm_clk_bulk_get_clock(dpu_kms->clocks, dpu_kms->num_clocks,
++					  "core");
++	if (!core_clk)
++		return 0;
++
++	rate = clk_get_rate(core_clk);
++	if (!rate)
++		return 0;
++
++	rate = min_t(unsigned long, rate, dpu_kms->perf.max_opp_clk_rate);
++	ret = dev_pm_opp_set_rate(&dpu_kms->pdev->dev, rate);
++	if (ret)
++		DPU_ERROR("failed to vote for core clock rate %lu: %d\n",
++			  rate, ret);
++
++	return ret;
+ }
+ 
+ static int __maybe_unused dpu_runtime_resume(struct device *dev)
+@@ -1457,12 +1553,26 @@
+ 
+ 	ddev = dpu_kms->dev;
+ 
++	rc = dpu_kms_restore_core_clk_vote(dpu_kms);
++	if (rc)
++		return rc;
++
+ 	rc = clk_bulk_prepare_enable(dpu_kms->num_clocks, dpu_kms->clocks);
+ 	if (rc) {
+ 		DPU_ERROR("clock enable failed rc:%d\n", rc);
+ 		return rc;
+ 	}
+ 
++	dpu_kms->aa569_spr_clocks_on = true;
++	rc = dpu_aa569_spr_restore(dpu_kms);
++	if (rc) {
++		dpu_vbif_axi_halt_request(dpu_kms);
++		dpu_kms->aa569_spr_clocks_on = false;
++		clk_bulk_disable_unprepare(dpu_kms->num_clocks, dpu_kms->clocks);
++		return rc;
++	}
++
++	dpu_vbif_axi_halt_release(dpu_kms);
+ 	dpu_vbif_init_memtypes(dpu_kms);
+ 
+ 	drm_for_each_encoder(encoder, ddev)
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.h
+@@ -83,6 +83,10 @@
+ 
+ 	struct dpu_hw_vbif *hw_vbif;
+ 	struct dpu_hw_mdp *hw_mdp;
++
++	/* Explicit fixed-profile phone bring-up backend; NULL on normal boards. */
++	struct aa569_spr_runtime *aa569_spr;
++	bool aa569_spr_clocks_on;
+ 
+ 	bool has_danger_ctrl;
+ 
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+@@ -116,7 +116,7 @@
+ static u64 _dpu_plane_calc_bw(const struct dpu_mdss_cfg *catalog,
+ 	const struct msm_format *fmt,
+ 	const struct drm_display_mode *mode,
+-	struct dpu_sw_pipe_cfg *pipe_cfg)
++	const struct dpu_sw_pipe_cfg *pipe_cfg)
+ {
+ 	int src_width, src_height, dst_height, fps;
+ 	u64 plane_pixel_rate, plane_bit_rate;
+@@ -163,7 +163,7 @@
+  * Clock equation: dst_w * v_total * fps * (src_h / dst_h)
+  */
+ static u64 _dpu_plane_calc_clk(const struct drm_display_mode *mode,
+-		struct dpu_sw_pipe_cfg *pipe_cfg)
++		const struct dpu_sw_pipe_cfg *pipe_cfg)
+ {
+ 	int dst_width, src_height, dst_height, fps;
+ 	u64 plane_clk;
+@@ -188,11 +188,11 @@
+  * Recompute from the NEW pipe geometry; atomic_update's cached plane votes
+  * still describe the previous frame during the check of a fresh enable.
+  */
+-int dpu_plane_calc_aa569_perf(struct drm_plane_state *state,
++int dpu_plane_calc_aa569_perf(const struct drm_plane_state *state,
+ 			    const struct drm_display_mode *mode, u64 *bw, u64 *clock)
+ {
+ 	struct dpu_plane *pdpu = to_dpu_plane(state->plane);
+-	struct dpu_plane_state *pstate = to_dpu_plane_state(state);
++	const struct dpu_plane_state *pstate = to_dpu_plane_state(state);
+ 	const struct msm_format *fmt;
+ 	u64 total = 0, maximum = 0;
+ 	int i;
+@@ -201,7 +201,7 @@
+ 		return -EINVAL;
+ 	fmt = msm_framebuffer_format(state->fb);
+ 	for (i = 0; i < PIPES_PER_PLANE; i++) {
+-		struct dpu_sw_pipe_cfg *cfg = &pstate->pipe_cfg[i];
++		const struct dpu_sw_pipe_cfg *cfg = &pstate->pipe_cfg[i];
+ 
+ 		if (!drm_rect_width(&cfg->src_rect))
+ 			continue;
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.h
+@@ -75,7 +75,7 @@
+ 			       struct drm_plane_state **states,
+ 			       unsigned int num_planes);
+ 
+-int dpu_plane_calc_aa569_perf(struct drm_plane_state *state,
++int dpu_plane_calc_aa569_perf(const struct drm_plane_state *state,
+ 			    const struct drm_display_mode *mode, u64 *bw, u64 *clock);
+ 
+ #endif /* _DPU_PLANE_H_ */
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_vbif.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_vbif.c
+@@ -260,6 +260,42 @@
+ 	}
+ }
+ 
++/**
++ * dpu_vbif_axi_halt_request - halt the VBIF AXI ports before power collapse
++ * @dpu_kms:	DPU handler
++ *
++ * Requests the halt and waits for it for a bounded time.  A halt that is
++ * not acknowledged is reported but does not hold up the power collapse.
++ */
++void dpu_vbif_axi_halt_request(struct dpu_kms *dpu_kms)
++{
++	struct dpu_hw_vbif *vbif = dpu_kms->hw_vbif;
++
++	if (!vbif || !vbif->ops.set_axi_halt || !vbif->ops.get_axi_halt_status)
++		return;
++
++	vbif->ops.set_axi_halt(vbif, true);
++	if (vbif->ops.get_axi_halt_status(vbif))
++		DPU_ERROR("VBIF AXI ports did not halt before power collapse\n");
++}
++
++/**
++ * dpu_vbif_axi_halt_release - release the VBIF AXI ports after power up
++ * @dpu_kms:	DPU handler
++ *
++ * A power collapse clears the halt on its own; this releases it when the
++ * power domain stayed up.
++ */
++void dpu_vbif_axi_halt_release(struct dpu_kms *dpu_kms)
++{
++	struct dpu_hw_vbif *vbif = dpu_kms->hw_vbif;
++
++	if (!vbif || !vbif->ops.set_axi_halt)
++		return;
++
++	vbif->ops.set_axi_halt(vbif, false);
++}
++
+ #ifdef CONFIG_DEBUG_FS
+ 
+ void dpu_debugfs_vbif_init(struct dpu_kms *dpu_kms, struct dentry *debugfs_root)
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_vbif.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_vbif.h
+@@ -44,6 +44,10 @@
+ 
+ void dpu_vbif_init_memtypes(struct dpu_kms *dpu_kms);
+ 
++void dpu_vbif_axi_halt_request(struct dpu_kms *dpu_kms);
++
++void dpu_vbif_axi_halt_release(struct dpu_kms *dpu_kms);
++
+ void dpu_debugfs_vbif_init(struct dpu_kms *dpu_kms, struct dentry *debugfs_root);
+ 
+ #endif /* __DPU_VBIF_H__ */
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -173,6 +173,7 @@
+ 	unsigned int lanes;
+ 	enum mipi_dsi_pixel_format format;
+ 	unsigned long mode_flags;
++	unsigned long hs_rate;
+ 
+ 	/* lane data parsed via DT */
+ 	int dlane_swap;
+@@ -655,6 +656,62 @@
+ 	return pclk_rate;
+ }
+ 
++/*
++ * A command-mode panel can advertise a characterized HS ceiling independent of
++ * its scan timings. Use the ceiling to finish each native422 burst promptly;
++ * CMD porches describe historical overhead, not the physical lane clock.
++ * Do not change the established video/C-PHY/bonded or unspecified-rate paths.
++ */
++static bool dsi_use_native422_hs_rate(const struct msm_dsi_host *msm_host,
++				    bool is_bonded_dsi)
++{
++	return msm_host->hs_rate && msm_host->dsc && msm_host->dsc->native_422 &&
++		!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO) &&
++		!msm_host->cphy_mode && !is_bonded_dsi;
++}
++
++static int dsi_native422_cmd_rates(const struct msm_dsi_host *msm_host,
++				 const struct drm_display_mode *mode,
++				 unsigned long *pixel_rate,
++				 unsigned long *byte_rate)
++{
++	const struct drm_dsc_config *dsc = msm_host->dsc;
++	u32 bpp = mipi_dsi_pixel_format_to_bpp(msm_host->format);
++	u32 slices_per_pkt = msm_host->dsc_slice_per_pkt ?: 1;
++	u64 line_bytes, frame_bits, refresh_hz, required_lane_rate;
++
++	if (!msm_host->lanes || msm_host->lanes > 4 || bpp != 30 ||
++	    mode->clock <= 0 || mode->hdisplay <= 0 || mode->vdisplay <= 0 ||
++	    mode->htotal < mode->hdisplay || mode->vtotal < mode->vdisplay ||
++	    !dsc->slice_width || !dsc->slice_chunk_size || !dsc->slice_count ||
++	    dsc->pic_width != mode->hdisplay || dsc->pic_height != mode->vdisplay ||
++	    dsc->slice_count * dsc->slice_width != dsc->pic_width ||
++	    slices_per_pkt > dsc->slice_count ||
++	    dsc->slice_count % slices_per_pkt)
++		return -EINVAL;
++
++	/* Round down to a whole byte clock, never exceed the advertised ceiling. */
++	*byte_rate = msm_host->hs_rate / 8;
++	if (!*byte_rate)
++		return -EINVAL;
++
++	/* Each packet has a four-byte header, a DCS opcode and a two-byte CRC. */
++	line_bytes = (u64)dsc->slice_count * dsc->slice_chunk_size +
++		     7 * (dsc->slice_count / slices_per_pkt);
++	frame_bits = line_bytes * mode->vdisplay * 8;
++	/* Round refresh upward: a conservative payload lower-bound check. */
++	refresh_hz = DIV_ROUND_UP_ULL((u64)mode->clock * 1000,
++				    (u64)mode->htotal * mode->vtotal);
++	required_lane_rate = DIV_ROUND_UP_ULL(frame_bits * refresh_hz,
++					    msm_host->lanes);
++	if (required_lane_rate > (u64)*byte_rate * 8)
++		return -ERANGE;
++
++	/* Retain MSM's uncompressed interface-bpp convention for the pixel clock. */
++	*pixel_rate = mult_frac(*byte_rate, 8 * msm_host->lanes, bpp);
++	return 0;
++}
++
+ unsigned long dsi_byte_clk_get_rate(struct mipi_dsi_host *host, bool is_bonded_dsi,
+ 				    const struct drm_display_mode *mode)
+ {
+@@ -663,6 +720,14 @@
+ 	u32 bpp = mipi_dsi_pixel_format_to_bpp(msm_host->format);
+ 	unsigned long pclk_rate = dsi_get_pclk_rate(mode, msm_host->dsc, is_bonded_dsi);
+ 	unsigned long pclk_bpp;
++
++	if (dsi_use_native422_hs_rate(msm_host, is_bonded_dsi)) {
++		unsigned long pixel_rate, byte_rate;
++
++		if (dsi_native422_cmd_rates(msm_host, mode, &pixel_rate, &byte_rate))
++			return 0; /* mode_valid must reject an impossible packet budget */
++		return byte_rate;
++	}
+ 
+ 	if (lanes == 0) {
+ 		pr_err("%s: forcing mdss_dsi lanes to 1\n", __func__);
+@@ -678,24 +743,35 @@
+ 	return pclk_bpp;
+ }
+ 
+-static void dsi_calc_pclk(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
+-{
++static int dsi_calc_pclk(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
++{
++	if (dsi_use_native422_hs_rate(msm_host, is_bonded_dsi))
++		return dsi_native422_cmd_rates(msm_host, msm_host->mode,
++					      &msm_host->pixel_clk_rate,
++					      &msm_host->byte_clk_rate);
++
+ 	msm_host->pixel_clk_rate = dsi_get_pclk_rate(msm_host->mode, msm_host->dsc, is_bonded_dsi);
+ 	msm_host->byte_clk_rate = dsi_byte_clk_get_rate(&msm_host->base, is_bonded_dsi,
+ 							msm_host->mode);
+ 
+ 	DBG("pclk=%lu, bclk=%lu", msm_host->pixel_clk_rate,
+ 				msm_host->byte_clk_rate);
++
++	return 0;
+ }
+ 
+ int dsi_calc_clk_rate_6g(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
+ {
++	int ret;
++
+ 	if (!msm_host->mode) {
+ 		pr_err("%s: mode not set\n", __func__);
+ 		return -EINVAL;
+ 	}
+ 
+-	dsi_calc_pclk(msm_host, is_bonded_dsi);
++	ret = dsi_calc_pclk(msm_host, is_bonded_dsi);
++	if (ret)
++		return ret;
+ 	msm_host->esc_clk_rate = clk_get_rate(msm_host->esc_clk);
+ 	return 0;
+ }
+@@ -705,8 +781,11 @@
+ 	u32 bpp = mipi_dsi_pixel_format_to_bpp(msm_host->format);
+ 	unsigned int esc_mhz, esc_div;
+ 	unsigned long byte_mhz;
+-
+-	dsi_calc_pclk(msm_host, is_bonded_dsi);
++	int ret;
++
++	ret = dsi_calc_pclk(msm_host, is_bonded_dsi);
++	if (ret)
++		return ret;
+ 
+ 	msm_host->src_clk_rate = mult_frac(msm_host->pixel_clk_rate, bpp, 8);
+ 
+@@ -1729,6 +1808,7 @@
+ 	msm_host->lanes = dsi->lanes;
+ 	msm_host->format = dsi->format;
+ 	msm_host->mode_flags = dsi->mode_flags;
++	msm_host->hs_rate = dsi->hs_rate;
+ 	if (dsi->dsc) {
+ 		msm_host->dsc = dsi->dsc;
+ 		if (dsi->mode_flags & MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT)
+@@ -2026,8 +2106,37 @@
+ 	return -EINVAL;
+ }
+ 
++/*
++ * DSC 1.2 first_line_bpg_offset as a function of the slice height (the
++ * stepped recommendation panel vendors bake into their fixed PPS: 12 for
++ * 8-19 lines, 13 for 20-30, 14 for 31-41, 15 above), capped as the spec
++ * requires at the uncompressed bits-per-group minus 3*bpp.
++ */
++static u8 dsi_dsc_1_2_first_line_bpg_offset(const struct drm_dsc_config *dsc)
++{
++	u8 bpp = drm_dsc_get_bpp_int(dsc);
++	u8 offset;
++
++	if (dsc->slice_height < 8)
++		offset = 2 * (dsc->slice_height - 1);
++	else if (dsc->slice_height < 20)
++		offset = 12;
++	else if (dsc->slice_height <= 30)
++		offset = 13;
++	else if (dsc->slice_height < 42)
++		offset = 14;
++	else
++		offset = 15;
++
++	if (dsc->native_422)
++		return min(offset, (u8)(3 * bpp * 4 - 3 * bpp));
++
++	return min(offset, (u8)((3 * bpp + 2) * 3 - 3 * bpp));
++}
++
+ static int dsi_populate_dsc_params(struct msm_dsi_host *msm_host, struct drm_dsc_config *dsc)
+ {
++	enum drm_dsc_params_type rc_type;
+ 	int ret;
+ 
+ 	if (dsc->bits_per_pixel & 0xf) {
+@@ -2052,22 +2161,61 @@
+ 		return -EOPNOTSUPP;
+ 	}
+ 
++	/* Native 422 must retain its chroma mode and use the matching RC table. */
++	if (dsc->native_422 &&
++	    (dsc->dsc_version_major != 1 || dsc->dsc_version_minor != 2 ||
++	     dsc->native_420 || dsc->slice_width < 2 ||
++	     (dsc->slice_width & 1) || dsc->slice_height < 2))
++		return -EINVAL;
++
+ 	dsc->simple_422 = 0;
+-	dsc->convert_rgb = 1;
++	dsc->convert_rgb = !dsc->native_422;
+ 	dsc->vbr_enable = 0;
+ 
+ 	drm_dsc_set_const_params(dsc);
+ 	drm_dsc_set_rc_buf_thresh(dsc);
+ 
+-	/* DPU supports only pre-SCR panels */
+-	ret = drm_dsc_setup_rc_params(dsc, DRM_DSC_1_1_PRE_SCR);
++	/*
++	 * The RC range table and the first-line budget are part of the PPS the
++	 * panel decodes with, so follow the DSC generation the panel declares:
++	 * a DSC 1.2 panel that takes its PPS from a vendor blob (no DCS PPS)
++	 * only decodes an encoder that uses the 1.2 ranges and the 1.2
++	 * slice-height dependent first_line_bpg_offset.
++	 */
++	if (dsc->dsc_version_major == 1 && dsc->dsc_version_minor >= 2)
++		rc_type = dsc->native_422 ? DRM_DSC_1_2_422 : DRM_DSC_1_2_444;
++	else
++		rc_type = DRM_DSC_1_1_PRE_SCR;
++
++	ret = drm_dsc_setup_rc_params(dsc, rc_type);
+ 	if (ret) {
+ 		DRM_DEV_ERROR(&msm_host->pdev->dev, "could not find DSC RC parameters\n");
+ 		return ret;
+ 	}
+ 
++	if (rc_type == DRM_DSC_1_2_444 || rc_type == DRM_DSC_1_2_422)
++		dsc->first_line_bpg_offset = dsi_dsc_1_2_first_line_bpg_offset(dsc);
++
+ 	dsc->initial_scale_value = drm_dsc_initial_scale_value(dsc);
+ 	dsc->line_buf_depth = dsc->bits_per_component + 1;
++
++	if (dsc->native_422) {
++		struct drm_dsc_config group = *dsc;
++
++		/*
++		 * The DRM RC arithmetic consumes two-pixel-group bpp for native
++		 * 422. MSM bandwidth/timing and the DPU hardware API consume
++		 * physical-pixel bpp (the DPU doubles its own register field).
++		 * Do not leave the doubled value in the shared configuration.
++		 */
++		group.bits_per_pixel *= 2;
++		ret = drm_dsc_compute_rc_parameters(&group);
++		if (ret)
++			return ret;
++		group.bits_per_pixel = dsc->bits_per_pixel;
++		*dsc = group;
++		return 0;
++	}
+ 
+ 	return drm_dsc_compute_rc_parameters(dsc);
+ }
+--- a/drivers/gpu/drm/msm/dsi/dsi_manager.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_manager.c
+@@ -416,6 +416,8 @@
+ 	unsigned long byte_clk_rate;
+ 
+ 	byte_clk_rate = dsi_byte_clk_get_rate(host, IS_BONDED_DSI(), mode);
++	if (!byte_clk_rate)
++		return MODE_CLOCK_RANGE;
+ 
+ 	opp = dev_pm_opp_find_freq_ceil(&pdev->dev, &byte_clk_rate);
+ 	if (!IS_ERR(opp)) {
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c
+@@ -5,7 +5,7 @@
+ 
+ #include <linux/clk-provider.h>
+ #include <linux/platform_device.h>
+-#include <linux/pm_clock.h>
++#include <linux/clk.h>
+ #include <linux/pm_runtime.h>
+ #include <dt-bindings/phy/phy.h>
+ 
+@@ -680,22 +680,25 @@
+ 	if (ret)
+ 		return ret;
+ 
++	phy->ahb_clk = devm_clk_get(dev, "iface");
++	if (IS_ERR(phy->ahb_clk))
++		return dev_err_probe(dev, PTR_ERR(phy->ahb_clk),
++				     "Unable to get iface clk\n");
++
+ 	platform_set_drvdata(pdev, phy);
+ 
+ 	ret = devm_pm_runtime_enable(dev);
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = devm_pm_clk_create(dev);
+-	if (ret)
+-		return ret;
+-
+-	ret = pm_clk_add(dev, "iface");
+-	if (ret < 0)
+-		return dev_err_probe(dev, ret, "Unable to get iface clk\n");
+-
+ 	if (phy->cfg->ops.pll_init) {
++		/* PLL registration reads the handover state from the PHY. */
++		ret = pm_runtime_resume_and_get(dev);
++		if (ret < 0)
++			return ret;
++
+ 		ret = phy->cfg->ops.pll_init(phy);
++		pm_runtime_put(dev);
+ 		if (ret)
+ 			return dev_err_probe(dev, ret,
+ 					     "PLL init failed; need separate clk driver\n");
+@@ -710,8 +713,25 @@
+ 	return 0;
+ }
+ 
++static int dsi_phy_runtime_suspend(struct device *dev)
++{
++	struct msm_dsi_phy *phy = dev_get_drvdata(dev);
++
++	/* A prepared iface clock alone pins DISPCC and its power domain. */
++	clk_disable_unprepare(phy->ahb_clk);
++	return 0;
++}
++
++static int dsi_phy_runtime_resume(struct device *dev)
++{
++	struct msm_dsi_phy *phy = dev_get_drvdata(dev);
++
++	return clk_prepare_enable(phy->ahb_clk);
++}
++
+ static const struct dev_pm_ops dsi_phy_pm_ops = {
+-	SET_RUNTIME_PM_OPS(pm_clk_suspend, pm_clk_resume, NULL)
++	RUNTIME_PM_OPS(dsi_phy_runtime_suspend, dsi_phy_runtime_resume, NULL)
++	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ };
+ 
+ static struct platform_driver dsi_phy_platform_driver = {
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy.h
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy.h
+@@ -95,6 +95,7 @@
+ #define DSI_LANE_MAX			5
+ 
+ struct msm_dsi_phy {
++	struct clk *ahb_clk;
+ 	struct platform_device *pdev;
+ 	void __iomem *base;
+ 	void __iomem *pll_base;
+--- a/drivers/gpu/drm/msm/msm_mdss.c
++++ b/drivers/gpu/drm/msm/msm_mdss.c
+@@ -324,6 +324,7 @@
+ static int msm_mdss_reset(struct device *dev)
+ {
+ 	struct reset_control *reset;
++	int ret;
+ 
+ 	reset = reset_control_get_optional_exclusive(dev, NULL);
+ 	if (!reset) {
+@@ -334,17 +335,19 @@
+ 				     "failed to acquire mdss reset\n");
+ 	}
+ 
+-	reset_control_assert(reset);
++	ret = reset_control_assert(reset);
++	if (ret)
++		goto out;
+ 	/*
+ 	 * Tests indicate that reset has to be held for some period of time,
+ 	 * make it one frame in a typical system
+ 	 */
+ 	msleep(20);
+-	reset_control_deassert(reset);
+-
++	ret = reset_control_deassert(reset);
++
++out:
+ 	reset_control_put(reset);
+-
+-	return 0;
++	return ret;
+ }
+ 
+ /*
+--- a/drivers/gpu/drm/panel/panel-aa569/panel-oneplus-aa569.c
++++ b/drivers/gpu/drm/panel/panel-aa569/panel-oneplus-aa569.c
+@@ -407,10 +407,10 @@
+ 	ctx->panel.prepare_prev_first = true;
+ 	ctx->dsc = aa569_dsc;
+ 	dsi->dsc = &ctx->dsc;
+-	dsi->dsc_slice_per_pkt = 2;
+ 	dsi->lanes = 4;
+ 	dsi->format = MIPI_DSI_FMT_RGB101010;
+-	dsi->mode_flags = MIPI_DSI_MODE_NO_EOT_PACKET | MIPI_DSI_CLOCK_NON_CONTINUOUS;
++	dsi->mode_flags = MIPI_DSI_MODE_NO_EOT_PACKET | MIPI_DSI_CLOCK_NON_CONTINUOUS |
++			  MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT;
+ 	dsi->hs_rate = 1363200000;
+ 	mipi_dsi_set_drvdata(dsi, ctx);
+ 	ctx->backlight = devm_backlight_device_register(dev, "oneplus13-aa569",
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
+@@ -426,6 +426,7 @@
+ 	{ .compatible = "qcom,sm8150-mdss" },
+ 	{ .compatible = "qcom,sm8250-mdss" },
+ 	{ .compatible = "qcom,sm8450-mdss" },
++	{ .compatible = "qcom,sm8750-mdss" },
+ 	{ .compatible = "qcom,x1e80100-mdss" },
+ 	{ }
+ };

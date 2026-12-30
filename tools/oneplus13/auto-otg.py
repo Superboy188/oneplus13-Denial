@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import time
 
@@ -142,6 +143,30 @@ class Controller:
                     off_count=self.off_count,last_off_observation=self.last_off_observation)
 
 
+def wait_for_role_change(state, port=Path('/sys/class/typec/port0')):
+    """Use standard sysfs role notifications only while idle and not sourcing."""
+    kernel = state['kernel']
+    if kernel['state'] != 5 or kernel['source'] or state['physical']['host_source']:
+        time.sleep(.25)
+        return
+    try:
+        with (port/'power_role').open('rb', buffering=0) as power, \
+                (port/'data_role').open('rb', buffering=0) as data:
+            poller = select.poll()
+            poller.register(power, select.POLLPRI)
+            poller.register(data, select.POLLPRI)
+            # Read on the watched descriptors so a swap before registration
+            # cannot leave us waiting three seconds in host mode.
+            if b'[sink]' in power.read().split() and b'[device]' in data.read().split():
+                events = poller.poll(3000)
+                if not events or all(flags & select.POLLPRI for _, flags in events):
+                    return
+    except OSError:
+        pass
+    # The port may still be appearing, or rebuilding after resume.
+    time.sleep(.25)
+
+
 def save(value):
     temporary = RUNTIME/'state.tmp'
     temporary.write_text(json.dumps(value, sort_keys=True)+'\n')
@@ -198,7 +223,8 @@ def main():
                 if state != previous:
                     save(state)
                     previous = state
-                time.sleep(.25)
+                if not stopping:
+                    wait_for_role_change(state)
         finally:
             try:
                 save(controller.close())

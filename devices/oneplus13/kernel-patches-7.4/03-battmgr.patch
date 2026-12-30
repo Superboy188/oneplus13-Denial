@@ -1,0 +1,737 @@
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -16,6 +16,31 @@
+ #include <linux/soc/qcom/pmic_glink.h>
+ #include <linux/math.h>
+ #include <linux/units.h>
++#include <linux/of.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include "oneplus13-otg-protocol.h"
++#include "oneplus13-otg-lease.h"
++#include <linux/moduleparam.h>
++#include "oneplus13-otg-supply-read.h"
++#include "oneplus13-otg-supply-lease.h"
++#include "oneplus13-otg-auto-policy.h"
++
++/* Separate GET-only probe: never enables the supply or an old lease. */
++static bool oneplus13_otg_supply_read;
++module_param_named(oneplus13_otg_supply_read, oneplus13_otg_supply_read, bool, 0400);
++MODULE_PARM_DESC(oneplus13_otg_supply_read, "Manual phone-only GET24/GET64; no supply setters");
++
++static bool oneplus13_otg_auto;
++module_param_named(oneplus13_otg_auto, oneplus13_otg_auto, bool, 0400);
++MODULE_PARM_DESC(oneplus13_otg_auto,
++                 "Desktop automatic OTG owner with event generation and 15s heartbeat watchdog");
++
++/* Manual one-shot VBUS experiment; never starts without an explicit sysfs store. */
++static bool oneplus13_otg_supply_lease;
++module_param_named(oneplus13_otg_supply_lease, oneplus13_otg_supply_lease, bool, 0400);
++MODULE_PARM_DESC(oneplus13_otg_supply_lease,
++		 "Manual phone-only 64-then-24 supply lease with bounded best-effort restore");
+ 
+ #define BATTMGR_CHEMISTRY_LEN	4
+ #define BATTMGR_STRING_LEN	128
+@@ -26,6 +51,15 @@
+ 	QCOM_BATTMGR_SM8550,
+ 	QCOM_BATTMGR_X1E80100,
+ };
++
++/* Battery current is positive while discharging */
++#define QCOM_BATTMGR_QUIRK_BATT_CURRENT_INVERTED	BIT(0)
++/* BATT_POWER_NOW does not follow the battery power */
++#define QCOM_BATTMGR_QUIRK_NO_BATT_POWER_NOW		BIT(1)
++/* The charge control opcode and properties mean something else */
++#define QCOM_BATTMGR_QUIRK_NO_CHARGE_CONTROL		BIT(2)
++/* The phone firmware reports a stale battery status. */
++#define QCOM_BATTMGR_QUIRK_STATUS_FROM_CURRENT		BIT(7)
+ 
+ #define BATTMGR_BAT_STATUS		0x1
+ 
+@@ -313,6 +347,7 @@
+ 	struct pmic_glink_client *client;
+ 
+ 	enum qcom_battmgr_variant variant;
++	unsigned long quirks;
+ 
+ 	struct power_supply *ac_psy;
+ 	struct power_supply *bat_psy;
+@@ -325,6 +360,33 @@
+ 	struct completion ack;
+ 
+ 	bool service_up;
++
++	/* Optional phone-only requests; ambiguity forbids reuse in this boot. */
++	spinlock_t op13_otg_lock;
++	struct completion op13_otg_ack;
++	int op13_otg_error;
++	bool op13_otg_pending;
++	bool op13_otg_poisoned;
++	unsigned int op13_otg_opcode;
++	unsigned int op13_otg_property;
++	unsigned int op13_otg_value;
++	struct op13_otg_lease op13_otg_lease;
++	struct op13_otg_supply_lease op13_otg_supply_lease;
++	struct work_struct op13_otg_auto_work;
++	unsigned int op13_otg_auto_generation;
++	unsigned int op13_otg_auto_start_generation;
++	bool op13_otg_auto_source;
++	bool op13_otg_auto_started;
++	bool op13_otg_auto_notifications_ready;
++	bool op13_otg_auto_starting;
++	bool op13_otg_auto_detach_pending;
++	struct delayed_work op13_otg_restore_work;
++	struct delayed_work op13_otg_supply_restore_work;
++	u64 op13_otg_deadline;
++	u64 op13_otg_supply_deadline;
++	bool op13_otg_stopping;
++	bool op13_otg_awake;
++	struct wakeup_source *op13_otg_wakeup;
+ 
+ 	struct qcom_battmgr_info info;
+ 	struct qcom_battmgr_status status;
+@@ -509,6 +571,52 @@
+ 	return ret;
+ }
+ 
++/* Read the phone's source and current in one serialized firmware exchange. */
++static int qcom_battmgr_phone_status(struct qcom_battmgr *battmgr,
++				    union power_supply_propval *val)
++{
++	bool online;
++	s32 current_now;
++	int ret;
++
++	mutex_lock(&battmgr->lock);
++	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET,
++					   USB_ONLINE, 0);
++	if (ret)
++		goto out;
++	online = battmgr->usb.online;
++	if (!online) {
++		ret = qcom_battmgr_request_property(battmgr, BATTMGR_WLS_PROPERTY_GET,
++						   WLS_ONLINE, 0);
++		if (ret)
++			goto out;
++		online = battmgr->wireless.online;
++	}
++	if (!online) {
++		val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
++		goto out;
++	}
++	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET,
++					   BATT_CURR_NOW, 0);
++	if (ret)
++		goto out;
++	/* This quirk is paired with BATT_CURRENT_INVERTED on this phone. */
++	current_now = battmgr->status.current_now;
++	if (current_now < 0) {
++		val->intval = POWER_SUPPLY_STATUS_CHARGING;
++		goto out;
++	}
++	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET,
++					   BATT_CAPACITY, 0);
++	if (ret)
++		goto out;
++	val->intval = battmgr->status.percent == 100 ? POWER_SUPPLY_STATUS_FULL :
++		     POWER_SUPPLY_STATUS_NOT_CHARGING;
++out:
++	mutex_unlock(&battmgr->lock);
++	return ret;
++}
++
+ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
+ 					 enum power_supply_property psp,
+ 					 union power_supply_propval *val)
+@@ -530,6 +638,8 @@
+ 
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_STATUS:
++		if (battmgr->quirks & QCOM_BATTMGR_QUIRK_STATUS_FROM_CURRENT)
++			return qcom_battmgr_phone_status(battmgr, val);
+ 		val->intval = battmgr->status.status;
+ 		break;
+ 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
+@@ -561,6 +671,8 @@
+ 		break;
+ 	case POWER_SUPPLY_PROP_CURRENT_NOW:
+ 		val->intval = battmgr->status.current_now;
++		if (battmgr->quirks & QCOM_BATTMGR_QUIRK_BATT_CURRENT_INVERTED)
++			val->intval = -val->intval;
+ 		break;
+ 	case POWER_SUPPLY_PROP_POWER_NOW:
+ 		val->intval = battmgr->status.power_now;
+@@ -760,6 +872,11 @@
+ static int qcom_battmgr_bat_is_writeable(struct power_supply *psy,
+ 					 enum power_supply_property psp)
+ {
++	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
++
++	if (battmgr->quirks & QCOM_BATTMGR_QUIRK_NO_CHARGE_CONTROL)
++		return 0;
++
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+@@ -776,6 +893,9 @@
+ 					 const union power_supply_propval *pval)
+ {
+ 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
++
++	if (battmgr->quirks & QCOM_BATTMGR_QUIRK_NO_CHARGE_CONTROL)
++		return -EOPNOTSUPP;
+ 
+ 	if (!battmgr->service_up)
+ 		return -EAGAIN;
+@@ -1596,11 +1716,88 @@
+ 	complete(&battmgr->ack);
+ }
+ 
++/* ABL rewrites root identity. Reuse the existing exact SPR phone gate;
++ * generic qcom,sun alone never exposes this vendor interface.
++ */
++static bool op13_otg_machine(void)
++{
++	struct device_node *root;
++	const char *model, *chassis;
++	bool match = false;
++
++	root = of_find_node_by_path("/");
++	if (!root)
++		return false;
++	if (of_property_read_string(root, "model", &model) ||
++	    of_property_read_string(root, "chassis-type", &chassis) ||
++	    strcmp(chassis, "handset"))
++		goto out;
++	if (!strcmp(model, "OnePlus 13 (AA569 native display experimental candidate)"))
++		match = of_device_is_compatible(root, "oneplus,dodge") &&
++			of_device_is_compatible(root, "qcom,sm8750");
++	else if (!strcmp(model, "Qualcomm Technologies, Inc. Sun MTP,dodge"))
++		match = of_device_is_compatible(root, "qcom,sun");
++out:
++	of_node_put(root);
++	return match;
++}
++
++static bool op13_otg_auto_notification(struct qcom_battmgr *b,
++                                      const void *data, size_t len);
++
+ static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
+ {
+ 	const struct pmic_glink_hdr *hdr = data;
+ 	struct qcom_battmgr *battmgr = priv;
+-	unsigned int opcode = le32_to_cpu(hdr->opcode);
++	unsigned int opcode;
++	unsigned long flags;
++
++	if (!data || len < sizeof(*hdr))
++		return;
++	opcode = le32_to_cpu(hdr->opcode);
++	if (op13_otg_auto_notification(battmgr, data, len))
++		return;
++
++	/* Do not let unrelated power responses acknowledge this optional read.
++	 * Read-only vendor OTG properties use the existing client/serialization.
++	 */
++	spin_lock_irqsave(&battmgr->op13_otg_lock, flags);
++	if (battmgr->op13_otg_pending) {
++		unsigned int value;
++		int matched;
++
++		if (opcode == BATTMGR_NOTIFICATION) {
++			spin_unlock_irqrestore(&battmgr->op13_otg_lock, flags);
++			qcom_battmgr_notification(battmgr, data, len);
++			return;
++		}
++		matched = len == 24 ?
++			op13_otg_decode(data, 24, battmgr->op13_otg_opcode,
++					 battmgr->op13_otg_property, &value) : 0;
++		if (!matched && (oneplus13_otg_supply_lease || oneplus13_otg_auto) && op13_otg_machine())
++			matched = op13_otg_supply_decode(data, len,
++				battmgr->op13_otg_opcode, battmgr->op13_otg_property, &value);
++		if (matched) {
++			/* Only the first exact reply owns this completion. */
++			battmgr->op13_otg_pending = false;
++			battmgr->op13_otg_error = matched < 0 ? -EREMOTEIO : 0;
++			if (matched > 0)
++				battmgr->op13_otg_value = value;
++			complete(&battmgr->op13_otg_ack);
++		}
++		spin_unlock_irqrestore(&battmgr->op13_otg_lock, flags);
++		return;
++	}
++	spin_unlock_irqrestore(&battmgr->op13_otg_lock, flags);
++	/* A late optional response must not complete an ordinary battery read. */
++	if (op13_otg_machine() &&
++	    len >= 16 && (opcode == OP13_OTG_GET || opcode == OP13_OTG_SET) &&
++	    (op13_otg_le32((const unsigned char *)data + 12) == OP13_OTG_AP_ENABLE ||
++	     op13_otg_le32((const unsigned char *)data + 12) == OP13_OTG_SWITCH ||
++	     ((oneplus13_otg_supply_read || oneplus13_otg_supply_lease || oneplus13_otg_auto) &&
++	      (op13_otg_le32((const unsigned char *)data + 12) == OP13_OTG_VBUS_ENABLE ||
++	       op13_otg_le32((const unsigned char *)data + 12) == OP13_OTG_BOOST_CURRENT))))
++		return;
+ 
+ 	if (opcode == BATTMGR_NOTIFICATION)
+ 		qcom_battmgr_notification(battmgr, data, len);
+@@ -1611,6 +1808,261 @@
+ 		qcom_battmgr_sm8350_callback(battmgr, data, len);
+ }
+ 
++#include "oneplus13-otg-kernel.h"
++
++static ssize_t op13_otg_show(struct device *dev, unsigned int property, char *buf)
++{
++	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
++	unsigned int value = 0;
++	int ret;
++
++	if (!op13_otg_machine())
++		return -EOPNOTSUPP;
++	mutex_lock(&battmgr->lock);
++	ret = op13_otg_transfer(battmgr, OP13_OTG_GET, property, &value);
++	mutex_unlock(&battmgr->lock);
++	return ret ? ret : sysfs_emit(buf, "%u\n", value);
++}
++
++static ssize_t oneplus13_otg_ap_enable_show(struct device *dev,
++					 struct device_attribute *attr, char *buf)
++{
++	return op13_otg_show(dev, OP13_OTG_AP_ENABLE, buf);
++}
++
++static ssize_t oneplus13_otg_switch_show(struct device *dev,
++				      struct device_attribute *attr, char *buf)
++{
++	return op13_otg_show(dev, OP13_OTG_SWITCH, buf);
++}
++
++static struct device_attribute dev_attr_oneplus13_otg_ap_enable =
++	__ATTR(oneplus13_otg_ap_enable, 0400, oneplus13_otg_ap_enable_show, NULL);
++static struct device_attribute dev_attr_oneplus13_otg_switch =
++	__ATTR(oneplus13_otg_switch, 0400, oneplus13_otg_switch_show, NULL);
++/* No store methods and no automatic reads. The old lease stays 17/18-only. */
++static ssize_t oneplus13_otg_vbus_enable_show(struct device *dev,
++		struct device_attribute *attr, char *buf)
++{
++	if (!oneplus13_otg_supply_read)
++		return -EOPNOTSUPP;
++	return op13_otg_show(dev, OP13_OTG_VBUS_ENABLE, buf);
++}
++
++static ssize_t oneplus13_otg_boost_current_show(struct device *dev,
++		struct device_attribute *attr, char *buf)
++{
++	if (!oneplus13_otg_supply_read)
++		return -EOPNOTSUPP;
++	return op13_otg_show(dev, OP13_OTG_BOOST_CURRENT, buf);
++}
++
++static struct device_attribute dev_attr_oneplus13_otg_vbus_enable =
++	__ATTR(oneplus13_otg_vbus_enable, 0400, oneplus13_otg_vbus_enable_show, NULL);
++static struct device_attribute dev_attr_oneplus13_otg_boost_current =
++	__ATTR(oneplus13_otg_boost_current, 0400, oneplus13_otg_boost_current_show, NULL);
++
++static int op13_otg_supply_transport_healthy(void *context)
++{
++	struct qcom_battmgr *battmgr = context;
++	unsigned long flags;
++	int healthy;
++
++	spin_lock_irqsave(&battmgr->op13_otg_lock, flags);
++	healthy = battmgr->service_up && !battmgr->op13_otg_poisoned;
++	spin_unlock_irqrestore(&battmgr->op13_otg_lock, flags);
++	return healthy;
++}
++
++static int op13_otg_supply_get(void *context, unsigned int property,
++			       unsigned int *value)
++{
++	return op13_otg_transfer(context, OP13_OTG_GET, property, value);
++}
++
++static int op13_otg_supply_set(void *context, unsigned int property,
++			      unsigned int value)
++{
++	return op13_otg_transfer(context, OP13_OTG_SET, property, &value);
++}
++
++static int op13_otg_supply_expired(void *context)
++{
++	struct qcom_battmgr *battmgr = context;
++
++	return battmgr->op13_otg_stopping ||
++		ktime_get_boottime_ns() >= battmgr->op13_otg_supply_deadline;
++}
++
++static struct op13_otg_supply_io op13_otg_supply_io(struct qcom_battmgr *battmgr)
++{
++	return (struct op13_otg_supply_io) {
++		.context = battmgr,
++		.get = op13_otg_supply_get,
++		.set = op13_otg_supply_set,
++		.transport_healthy = op13_otg_supply_transport_healthy,
++		.expired = op13_otg_supply_expired,
++	};
++}
++
++#include "oneplus13-otg-auto-kernel.h"
++
++static void op13_otg_supply_restore_worker(struct work_struct *work)
++{
++	struct qcom_battmgr *battmgr = container_of(to_delayed_work(work),
++		struct qcom_battmgr, op13_otg_supply_restore_work);
++	struct op13_otg_supply_io io = op13_otg_supply_io(battmgr);
++
++	if (op13_otg_auto_watchdog_worker(battmgr))
++		return;
++	mutex_lock(&battmgr->lock);
++	if (battmgr->op13_otg_supply_lease.state == OP13_OTG_SUPPLY_ACTIVE ||
++	    battmgr->op13_otg_supply_lease.state == OP13_OTG_SUPPLY_ARMED)
++		op13_otg_supply_restore(&battmgr->op13_otg_supply_lease, &io);
++	mutex_unlock(&battmgr->lock);
++	if (battmgr->op13_otg_wakeup && battmgr->op13_otg_awake) {
++		__pm_relax(battmgr->op13_otg_wakeup);
++		battmgr->op13_otg_awake = false;
++	}
++}
++
++static void op13_otg_supply_remove(void *data)
++{
++	struct qcom_battmgr *battmgr = data;
++	struct op13_otg_supply_io io = op13_otg_supply_io(battmgr);
++
++	cancel_delayed_work_sync(&battmgr->op13_otg_supply_restore_work);
++	mutex_lock(&battmgr->lock);
++	if (battmgr->op13_otg_supply_lease.state == OP13_OTG_SUPPLY_ACTIVE ||
++	    battmgr->op13_otg_supply_lease.state == OP13_OTG_SUPPLY_ARMED)
++		op13_otg_supply_restore(&battmgr->op13_otg_supply_lease, &io);
++	mutex_unlock(&battmgr->lock);
++}
++
++static ssize_t oneplus13_otg_supply_lease_show(struct device *dev,
++		struct device_attribute *attr, char *buf)
++{
++	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
++	struct op13_otg_supply_lease lease;
++
++	mutex_lock(&battmgr->lock);
++	lease = battmgr->op13_otg_supply_lease;
++	mutex_unlock(&battmgr->lock);
++	return sysfs_emit(buf,
++		"state=%u used=%u saved_ap=%u saved_switch=%u saved_vbus=%u saved_current=%u dirty_ap=%u dirty_switch=%u dirty_vbus=%u dirty_current=%u\n",
++		lease.state, lease.used, lease.saved_ap, lease.saved_switch,
++		lease.saved_vbus, lease.saved_current, lease.dirty_ap,
++		lease.dirty_switch, lease.dirty_vbus, lease.dirty_current);
++}
++
++static ssize_t oneplus13_otg_supply_lease_store(struct device *dev,
++		struct device_attribute *attr, const char *buf, size_t count)
++{
++	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
++	struct op13_otg_supply_io io = op13_otg_supply_io(battmgr);
++	int ret;
++
++#ifdef MODULE
++	return -EOPNOTSUPP;
++#endif
++	if (!oneplus13_otg_supply_lease || oneplus13_otg_auto || !op13_otg_machine())
++		return -EOPNOTSUPP;
++	if (!sysfs_streq(buf, "arm") && !sysfs_streq(buf, "start") &&
++	    !sysfs_streq(buf, "restore"))
++		return -EINVAL;
++	if (sysfs_streq(buf, "arm")) {
++		if (atomic_cmpxchg(&op13_otg_boot_used, 0, 1))
++			return -EBUSY;
++		mutex_lock(&battmgr->lock);
++		battmgr->op13_otg_supply_deadline = ktime_get_boottime_ns() +
++			(u64)OP13_OTG_SUPPLY_WATCHDOG_SECONDS * NSEC_PER_SEC;
++		if (!schedule_delayed_work(&battmgr->op13_otg_supply_restore_work,
++					   OP13_OTG_SUPPLY_WATCHDOG_SECONDS * HZ)) {
++			ret = -EBUSY;
++			goto out;
++		}
++		if (battmgr->op13_otg_wakeup) {
++			__pm_stay_awake(battmgr->op13_otg_wakeup);
++			battmgr->op13_otg_awake = true;
++		}
++		ret = op13_otg_supply_arm(&battmgr->op13_otg_supply_lease, &io);
++		if (ret) {
++			cancel_delayed_work(&battmgr->op13_otg_supply_restore_work);
++			if (battmgr->op13_otg_wakeup && battmgr->op13_otg_awake) {
++				__pm_relax(battmgr->op13_otg_wakeup);
++				battmgr->op13_otg_awake = false;
++			}
++		}
++	} else if (sysfs_streq(buf, "start")) {
++		mutex_lock(&battmgr->lock);
++		if (battmgr->op13_otg_supply_lease.state != OP13_OTG_SUPPLY_ARMED ||
++		    op13_otg_supply_expired(battmgr)) {
++			ret = -EINVAL;
++			goto out;
++		}
++		battmgr->op13_otg_supply_deadline = ktime_get_boottime_ns() +
++			(u64)OP13_OTG_SUPPLY_WATCHDOG_SECONDS * NSEC_PER_SEC;
++		mod_delayed_work(system_freezable_wq,
++				 &battmgr->op13_otg_supply_restore_work,
++				 OP13_OTG_SUPPLY_WATCHDOG_SECONDS * HZ);
++		ret = op13_otg_supply_start(&battmgr->op13_otg_supply_lease, &io);
++	} else {
++		mutex_lock(&battmgr->lock);
++		ret = op13_otg_supply_restore(&battmgr->op13_otg_supply_lease, &io);
++		mutex_unlock(&battmgr->lock);
++		cancel_delayed_work(&battmgr->op13_otg_supply_restore_work);
++		if (battmgr->op13_otg_wakeup && battmgr->op13_otg_awake) {
++			__pm_relax(battmgr->op13_otg_wakeup);
++			battmgr->op13_otg_awake = false;
++		}
++		if (ret)
++			return ret;
++		return count;
++	}
++out:
++	mutex_unlock(&battmgr->lock);
++	return ret ? ret : count;
++}
++
++static struct device_attribute dev_attr_oneplus13_otg_supply_lease =
++	__ATTR(oneplus13_otg_supply_lease, 0600, oneplus13_otg_supply_lease_show,
++	       oneplus13_otg_supply_lease_store);
++
++static struct attribute *op13_otg_attrs[] = {
++	&dev_attr_oneplus13_otg_auto.attr,
++	&dev_attr_oneplus13_otg_ap_enable.attr,
++	&dev_attr_oneplus13_otg_switch.attr,
++	&dev_attr_oneplus13_otg_lease.attr,
++	&dev_attr_oneplus13_otg_vbus_enable.attr,
++	&dev_attr_oneplus13_otg_boost_current.attr,
++	&dev_attr_oneplus13_otg_supply_lease.attr,
++	NULL,
++};
++
++static umode_t op13_otg_visible(struct kobject *kobj, struct attribute *attr, int n)
++{
++	if (!op13_otg_machine())
++		return 0;
++	if (!oneplus13_otg_supply_read &&
++	    (attr == &dev_attr_oneplus13_otg_vbus_enable.attr ||
++	     attr == &dev_attr_oneplus13_otg_boost_current.attr))
++		return 0;
++	if (attr == &dev_attr_oneplus13_otg_lease.attr &&
++	    !oneplus13_otg_lease_enabled)
++		return 0;
++	if (attr == &dev_attr_oneplus13_otg_auto.attr && !oneplus13_otg_auto)
++		return 0;
++	if (attr == &dev_attr_oneplus13_otg_supply_lease.attr &&
++	    !oneplus13_otg_supply_lease)
++		return 0;
++	return attr->mode;
++}
++
++static const struct attribute_group op13_otg_group = {
++	.attrs = op13_otg_attrs,
++	.is_visible = op13_otg_visible,
++};
++
+ static void qcom_battmgr_enable_worker(struct work_struct *work)
+ {
+ 	struct qcom_battmgr *battmgr = container_of(work, struct qcom_battmgr, enable_work);
+@@ -1621,21 +2073,44 @@
+ 	};
+ 	int ret;
+ 
++	mutex_lock(&battmgr->lock);
++	if (READ_ONCE(battmgr->op13_otg_stopping)) {
++		mutex_unlock(&battmgr->lock);
++		return;
++	}
+ 	ret = qcom_battmgr_request(battmgr, &req, sizeof(req));
+-	if (ret)
++	WRITE_ONCE(battmgr->op13_otg_auto_notifications_ready, !ret);
++	mutex_unlock(&battmgr->lock);
++	if (ret) {
+ 		dev_err(battmgr->dev, "failed to request power notifications\n");
++		return;
++	}
++	/* Publish already-connected sources after the firmware becomes ready. */
++	if (battmgr->quirks & QCOM_BATTMGR_QUIRK_STATUS_FROM_CURRENT) {
++		power_supply_changed(battmgr->bat_psy);
++		power_supply_changed(battmgr->usb_psy);
++		power_supply_changed(battmgr->wls_psy);
++	}
+ }
+ 
+ static void qcom_battmgr_pdr_notify(void *priv, int state)
+ {
+ 	struct qcom_battmgr *battmgr = priv;
+-
+-	if (state == SERVREG_SERVICE_STATE_UP) {
+-		battmgr->service_up = true;
++	unsigned long flags;
++
++	spin_lock_irqsave(&battmgr->op13_otg_lock, flags);
++	if (state == SERVREG_SERVICE_STATE_UP && !battmgr->op13_otg_stopping) {
++		WRITE_ONCE(battmgr->service_up, true);
+ 		schedule_work(&battmgr->enable_work);
+ 	} else {
+-		battmgr->service_up = false;
+-	}
++		/* Preserve initial DOWN, but never reuse optional tuples after loss. */
++		if (READ_ONCE(battmgr->service_up) ||
++		    READ_ONCE(battmgr->op13_otg_pending))
++			WRITE_ONCE(battmgr->op13_otg_poisoned, true);
++		WRITE_ONCE(battmgr->op13_otg_auto_notifications_ready, false);
++		WRITE_ONCE(battmgr->service_up, false);
++	}
++	spin_unlock_irqrestore(&battmgr->op13_otg_lock, flags);
+ }
+ 
+ static const struct of_device_id qcom_battmgr_of_variants[] = {
+@@ -1649,6 +2124,70 @@
+ 	{}
+ };
+ 
++/*
++ * Devices whose firmware follows the protocol of their SoC but reports some
++ * values with a different meaning.
++ */
++static const struct of_device_id qcom_battmgr_of_quirks[] = {
++	{
++		.compatible = "qcom,sm8750-pmic-glink",
++		.data = (void *)(QCOM_BATTMGR_QUIRK_BATT_CURRENT_INVERTED |
++				 QCOM_BATTMGR_QUIRK_NO_BATT_POWER_NOW |
++				 QCOM_BATTMGR_QUIRK_STATUS_FROM_CURRENT),
++	},
++	{
++		.compatible = "oneplus,pad2pro-pmic-glink",
++		.data = (void *)(QCOM_BATTMGR_QUIRK_BATT_CURRENT_INVERTED |
++				 QCOM_BATTMGR_QUIRK_NO_BATT_POWER_NOW |
++				 QCOM_BATTMGR_QUIRK_NO_CHARGE_CONTROL),
++	},
++	{}
++};
++
++static bool qcom_battmgr_bat_prop_hidden(struct qcom_battmgr *battmgr,
++					 enum power_supply_property psp)
++{
++	switch (psp) {
++	/* Leave POWER_NOW out rather than report a value that is not one */
++	case POWER_SUPPLY_PROP_POWER_NOW:
++		return battmgr->quirks & QCOM_BATTMGR_QUIRK_NO_BATT_POWER_NOW;
++	/* Never send a request that the firmware reads as another command */
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++		return battmgr->quirks & QCOM_BATTMGR_QUIRK_NO_CHARGE_CONTROL;
++	default:
++		return false;
++	}
++}
++
++static const struct power_supply_desc *
++qcom_battmgr_sm8350_bat_desc(struct qcom_battmgr *battmgr,
++			     const struct power_supply_desc *desc)
++{
++	enum power_supply_property *props;
++	struct power_supply_desc *copy;
++	size_t i, n = 0;
++
++	if (!(battmgr->quirks & (QCOM_BATTMGR_QUIRK_NO_BATT_POWER_NOW |
++				 QCOM_BATTMGR_QUIRK_NO_CHARGE_CONTROL)))
++		return desc;
++
++	copy = devm_kmemdup(battmgr->dev, desc, sizeof(*desc), GFP_KERNEL);
++	props = devm_kcalloc(battmgr->dev, desc->num_properties, sizeof(*props),
++			     GFP_KERNEL);
++	if (!copy || !props)
++		return NULL;
++
++	for (i = 0; i < desc->num_properties; i++)
++		if (!qcom_battmgr_bat_prop_hidden(battmgr, desc->properties[i]))
++			props[n++] = desc->properties[i];
++
++	copy->properties = props;
++	copy->num_properties = n;
++
++	return copy;
++}
++
+ static char *qcom_battmgr_battery[] = { "battery" };
+ 
+ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+@@ -1676,14 +2215,27 @@
+ 	psy_cfg_supply.supplied_to = qcom_battmgr_battery;
+ 	psy_cfg_supply.num_supplicants = 1;
+ 
++	if (oneplus13_otg_auto &&
++	    (oneplus13_otg_lease_enabled || oneplus13_otg_supply_lease))
++		return dev_err_probe(dev, -EINVAL, "Conflicting OnePlus 13 OTG owners\n");
++	INIT_WORK(&battmgr->op13_otg_auto_work, op13_otg_auto_detach_worker);
+ 	mutex_init(&battmgr->lock);
+ 	init_completion(&battmgr->ack);
++	init_completion(&battmgr->op13_otg_ack);
++	spin_lock_init(&battmgr->op13_otg_lock);
++	INIT_DELAYED_WORK(&battmgr->op13_otg_restore_work, op13_otg_restore_worker);
++	INIT_DELAYED_WORK(&battmgr->op13_otg_supply_restore_work,
++			  op13_otg_supply_restore_worker);
+ 
+ 	match = of_match_device(qcom_battmgr_of_variants, dev->parent);
+ 	if (match)
+ 		battmgr->variant = (unsigned long)match->data;
+ 	else
+ 		battmgr->variant = QCOM_BATTMGR_SM8350;
++
++	match = of_match_device(qcom_battmgr_of_quirks, dev->parent);
++	if (match)
++		battmgr->quirks = (unsigned long)match->data;
+ 
+ 	ret = qcom_battmgr_charge_control_thresholds_init(battmgr);
+ 	if (ret < 0)
+@@ -1717,10 +2269,22 @@
+ 			return dev_err_probe(dev, PTR_ERR(battmgr->wls_psy),
+ 					     "failed to register wireless charing power supply\n");
+ 	} else {
++		/*
++		 * The SM8350-class firmware has no BATTMGR_BAT_INFO request, so
++		 * @unit is never populated from the firmware. It reports charge
++		 * domain values, so set it statically here - otherwise the
++		 * CHARGE_* properties are rejected with -ENODATA.
++		 */
++		battmgr->unit = QCOM_BATTMGR_UNIT_mAh;
++
+ 		if (battmgr->variant == QCOM_BATTMGR_SM8550)
+ 			psy_desc = &sm8550_bat_psy_desc;
+ 		else
+ 			psy_desc = &sm8350_bat_psy_desc;
++
++		psy_desc = qcom_battmgr_sm8350_bat_desc(battmgr, psy_desc);
++		if (!psy_desc)
++			return -ENOMEM;
+ 
+ 		battmgr->bat_psy = devm_power_supply_register(dev, psy_desc, &psy_cfg);
+ 		if (IS_ERR(battmgr->bat_psy))
+@@ -1750,9 +2314,25 @@
+ 	if (IS_ERR(battmgr->client))
+ 		return PTR_ERR(battmgr->client);
+ 
++	if ((oneplus13_otg_lease_enabled || oneplus13_otg_supply_lease || oneplus13_otg_auto) &&
++	    op13_otg_machine()) {
++		battmgr->op13_otg_wakeup = wakeup_source_register(dev, "oneplus13-otg-lease");
++		if (!battmgr->op13_otg_wakeup)
++			return -ENOMEM;
++	}
++	ret = devm_add_action_or_reset(dev, op13_otg_lease_remove, battmgr);
++	if (ret)
++		return ret;
++	ret = devm_add_action_or_reset(dev, op13_otg_supply_remove, battmgr);
++	if (ret)
++		return ret;
++	ret = devm_add_action_or_reset(dev, op13_otg_auto_remove, battmgr);
++	if (ret)
++		return ret;
+ 	pmic_glink_client_register(battmgr->client);
+ 
+-	return 0;
++	dev_set_drvdata(dev, battmgr);
++	return devm_device_add_group(dev, &op13_otg_group);
+ }
+ 
+ static const struct auxiliary_device_id qcom_battmgr_id_table[] = {

@@ -1,0 +1,280 @@
+--- a/drivers/input/misc/Kconfig
++++ b/drivers/input/misc/Kconfig
+@@ -13,6 +13,13 @@
+ 
+ if INPUT_MISC
+ 
++config INPUT_DODGE_SLIDER
++	tristate "OnePlus 13 AK09970 alert slider"
++	depends on I2C && REGULATOR
++	help
++	  Report the three positions of the OnePlus 13 magnetic alert
++	  slider using ABS_SND_PROFILE. The module is dodge-slider.
++
+ config INPUT_88PM860X_ONKEY
+ 	tristate "88PM860x ONKEY support"
+ 	depends on MFD_88PM860X
+--- a/drivers/input/misc/Makefile
++++ b/drivers/input/misc/Makefile
+@@ -5,6 +5,7 @@
+ 
+ # Each configuration option enables a list of files.
+ 
++obj-$(CONFIG_INPUT_DODGE_SLIDER)	+= dodge-slider.o
+ obj-$(CONFIG_INPUT_88PM860X_ONKEY)	+= 88pm860x_onkey.o
+ obj-$(CONFIG_INPUT_88PM80X_ONKEY)	+= 88pm80x_onkey.o
+ obj-$(CONFIG_INPUT_88PM886_ONKEY)	+= 88pm886-onkey.o
+--- /dev/null
++++ b/drivers/input/misc/dodge-slider.c
+@@ -0,0 +1,251 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* OnePlus 13 magnetic alert slider. No Android key handler or polling. */
++#include <linux/delay.h>
++#include <linux/i2c.h>
++#include <linux/input.h>
++#include <linux/interrupt.h>
++#include <linux/math.h>
++#include <linux/module.h>
++#include <linux/ratelimit.h>
++#include <linux/regulator/consumer.h>
++#include <linux/unaligned.h>
++
++#define AK_ID			0x00
++#define AK_SAMPLE		0x17
++#define AK_IRQ			0x20
++#define AK_MODE			0x21
++#define AK_X			0x22
++#define AK_Y			0x23
++#define AK_MAG			0x25
++#define AK_RESET		0x30
++#define AK_WIDE_CONTINUOUS	0x2a
++#define AK_X_Y_MAG_ENABLE	0x16
++
++struct dodge_slider {
++	struct i2c_client *client;
++	struct input_dev *input;
++	struct ratelimit_state limit;
++	bool fault;
++};
++
++/* PJZ110 boot thresholds from default_position_xtolen, in wide-range counts.
++ * The magnet can have either polarity. Never negate a narrow signed value.
++ */
++static int dodge_profile(int x, int y)
++{
++	int field = y < 0 ? -x : x;
++
++	if (field > 4000)
++		return SND_PROFILE_SILENT;
++	if (field < -5000)
++		return SND_PROFILE_RING;
++	return SND_PROFILE_VIBRATE;
++}
++
++static int dodge_read(struct i2c_client *client, u8 reg, u8 *buf, int len)
++{
++	int ret = i2c_smbus_read_i2c_block_data(client, reg, len, buf);
++
++	return ret < 0 ? ret : ret == len ? 0 : -EIO;
++}
++
++static int dodge_window(struct i2c_client *client, u8 reg, int low)
++{
++	u8 data[4];
++
++	/* Adjacent operate and release values, MSB first. */
++	if (low < S16_MIN || low >= S16_MAX)
++		return -ERANGE;
++	put_unaligned_be16(low + 1, data);
++	put_unaligned_be16(low, data + 2);
++	return i2c_smbus_write_i2c_block_data(client, reg, sizeof(data), data);
++}
++
++static int dodge_update(struct dodge_slider *slider)
++{
++	struct i2c_client *client = slider->client;
++	int x, y, z, profile, dx, dy, ret;
++	u8 data[7], irq[2] = { 0, AK_X_Y_MAG_ENABLE };
++	u32 magnitude;
++
++	/* Debounce the detent and wait for a fresh conversion. */
++	msleep(35);
++	ret = dodge_read(client, AK_SAMPLE, data, sizeof(data));
++	if (ret)
++		return ret;
++	if (!(data[0] & BIT(0)))
++		return -EAGAIN;
++
++	x = (s16)get_unaligned_be16(data + 5);
++	y = (s16)get_unaligned_be16(data + 3);
++	z = (s16)get_unaligned_be16(data + 1);
++	magnitude = int_sqrt((u32)(x * x) + (u32)(y * y) + (u32)(z * z));
++	profile = dodge_profile(x, y);
++
++	/* Arm the comparators for motion away from this detent. */
++	if (profile == SND_PROFILE_VIBRATE) {
++		dx = x < 0 ? 2000 : -3001;
++		dy = y < 0 ? 3000 : -3001;
++	} else if (profile == SND_PROFILE_SILENT) {
++		dx = x < 0 ? 3001 : -3001;
++		dy = -2701;
++	} else {
++		dx = x < 0 ? 3000 : -3000;
++		dy = -3001;
++	}
++	if (dx < 0)
++		irq[0] |= BIT(0);
++	if (dy < 0)
++		irq[0] |= BIT(1);
++
++	ret = dodge_window(client, AK_X, x + dx);
++	if (ret)
++		return ret;
++	ret = dodge_window(client, AK_Y, y + dy);
++	if (ret)
++		return ret;
++	ret = dodge_window(client, AK_MAG, magnitude + 2000);
++	if (ret)
++		return ret;
++	ret = i2c_smbus_write_i2c_block_data(client, AK_IRQ, sizeof(irq), irq);
++	if (ret)
++		return ret;
++	input_report_abs(slider->input, ABS_SND_PROFILE, profile);
++	input_sync(slider->input);
++	return 0;
++}
++
++static irqreturn_t dodge_irq(int irq, void *arg)
++{
++	struct dodge_slider *slider = arg;
++	int ret;
++
++	/* Do not spin on a stuck active-low line or an inaccessible bus. */
++	ret = __ratelimit(&slider->limit) ? dodge_update(slider) : -EBUSY;
++	if (ret == -EAGAIN)
++		ret = dodge_update(slider);
++	if (ret) {
++		disable_irq_nosync(irq);
++		slider->fault = true;
++		dev_err(&slider->client->dev, "slider IRQ paused until resume: %d\n", ret);
++	}
++	return IRQ_HANDLED;
++}
++
++static int dodge_start(struct dodge_slider *slider)
++{
++	int ret;
++
++	ret = i2c_smbus_write_byte_data(slider->client, AK_RESET, 1);
++	if (ret)
++		return ret;
++	usleep_range(5000, 6000);
++	ret = i2c_smbus_write_byte_data(slider->client, AK_MODE, AK_WIDE_CONTINUOUS);
++	if (ret)
++		return ret;
++	ret = dodge_update(slider);
++	return ret == -EAGAIN ? dodge_update(slider) : ret;
++}
++
++static void dodge_stop(void *arg)
++{
++	struct dodge_slider *slider = arg;
++
++	i2c_smbus_write_byte_data(slider->client, AK_MODE, 0);
++}
++
++static int dodge_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct dodge_slider *slider;
++	struct input_dev *input;
++	u8 id[4];
++	int ret;
++
++	if (client->irq <= 0)
++		return -EINVAL;
++	if (!i2c_check_functionality(client->adapter, I2C_FUNC_SMBUS_I2C_BLOCK |
++				     I2C_FUNC_SMBUS_WRITE_BYTE_DATA))
++		return -EOPNOTSUPP;
++	ret = devm_regulator_get_enable(dev, "vdd");
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot enable sensor supply\n");
++	usleep_range(5000, 6000);
++	ret = dodge_read(client, AK_ID, id, sizeof(id));
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot read sensor ID\n");
++	if (get_unaligned_be16(id) != 0x48c1)
++		return -ENODEV;
++
++	slider = devm_kzalloc(dev, sizeof(*slider), GFP_KERNEL);
++	input = devm_input_allocate_device(dev);
++	if (!slider || !input)
++		return -ENOMEM;
++	slider->client = client;
++	slider->input = input;
++	ratelimit_state_init(&slider->limit, HZ, 12);
++	i2c_set_clientdata(client, slider);
++	input->name = "OnePlus 13 Alert Slider";
++	input->id.bustype = BUS_I2C;
++	input_set_abs_params(input, ABS_SND_PROFILE, SND_PROFILE_SILENT,
++			     SND_PROFILE_RING, 0, 0);
++	ret = devm_add_action_or_reset(dev, dodge_stop, slider);
++	if (ret)
++		return ret;
++	ret = dodge_start(slider);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot arm slider\n");
++	ret = input_register_device(input);
++	if (ret)
++		return ret;
++	return devm_request_threaded_irq(dev, client->irq, NULL, dodge_irq,
++					 IRQF_ONESHOT, dev_name(dev), slider);
++}
++
++static int dodge_suspend(struct device *dev)
++{
++	struct dodge_slider *slider = dev_get_drvdata(dev);
++	int ret;
++
++	disable_irq(slider->client->irq);
++	ret = i2c_smbus_write_byte_data(slider->client, AK_MODE, 0);
++	/* A missing slider must not block system sleep. Resume resets it. */
++	if (ret)
++		dev_warn(dev, "slider power-down failed: %d\n", ret);
++	return 0;
++}
++
++static int dodge_resume(struct device *dev)
++{
++	struct dodge_slider *slider = dev_get_drvdata(dev);
++	int ret = dodge_start(slider);
++
++	/* Balance a previous fault mask independently of the suspend mask. */
++	if (ret && !slider->fault)
++		disable_irq_nosync(slider->client->irq);
++	if (!ret && slider->fault)
++		enable_irq(slider->client->irq);
++	slider->fault = !!ret;
++	enable_irq(slider->client->irq);
++	return ret;
++}
++static DEFINE_SIMPLE_DEV_PM_OPS(dodge_pm, dodge_suspend, dodge_resume);
++
++static const struct of_device_id dodge_match[] = {
++	{ .compatible = "oneplus,dodge-ak09970" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, dodge_match);
++
++static struct i2c_driver dodge_driver = {
++	.driver = {
++		.name = "dodge-slider",
++		.of_match_table = dodge_match,
++		.pm = pm_sleep_ptr(&dodge_pm),
++	},
++	.probe = dodge_probe,
++};
++module_i2c_driver(dodge_driver);
++
++MODULE_DESCRIPTION("OnePlus 13 AK09970 sound profile slider");
++MODULE_LICENSE("GPL");

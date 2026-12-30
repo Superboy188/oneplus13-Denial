@@ -1,0 +1,15 @@
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -5345,7 +5345,11 @@
+ 				       atomic_read(&ar->dp.num_tx_pending) == 0,
+ 				       ATH12K_FLUSH_TIMEOUT);
+ 	if (!time_left) {
+-		ath12k_mac_scan_range_tx_resume(ar);
++		/* No WMI start was sent, so there is no channel return to
++		 * wait for. Undo only the queue stop owned by this attempt.
++		 */
++		ar->scan.range_tx_paused = false;
++		ieee80211_wake_queues(hw);
+ 		return -ETIMEDOUT;
+ 	}
+ 

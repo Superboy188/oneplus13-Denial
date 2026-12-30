@@ -1,0 +1,177 @@
+Subject: [PATCH] Bluetooth: hci_qca: receive WCN7860 PERI events over H4
+
+The WCN7860 baudrate request uses a separate PERI command channel.
+Its event type is 0x34 and the host ID precedes the two-byte event
+header, as in btusb_qcom. Let H4 reassemble the response before
+checking the command status or completion. Preserve the existing TX
+sequence and timing, and keep the extra descriptor off other chips.
+
+The stock PJZ110 17.0.2.300 PeriPatchDLManager checks for 1 specifically
+in SET_BAUDRATE command complete. A standard command status uses 0.
+Log rejected responses as the H4 dispatcher discards callback returns.
+This does not make PERI confirmation mandatory for firmware setup.
+---
+diff --git a/drivers/bluetooth/hci_qca.c b/drivers/bluetooth/hci_qca.c
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -40,6 +40,41 @@
+ #include "hci_uart.h"
+ #include "btqca.h"
+ 
++/* WCN7860 PERI control channel, multiplexed with HCI on the UART. */
++#define QPERI_COMMAND_PKT		0x31
++#define QPERI_EVENT_PKT			0x34
++#define QPERI_EV_CLASS_PERI		0xf0
++#define PERI_EV_CMD_STATUS		0x00
++#define PERI_EV_CMD_COMPLETE		0x01
++#define QPERI_OP_GENERIC		0xfff1
++#define PGEN_SET_BAUDRATE		0x02
++#define PGEN_BAUDRATE_SUCCESS		0x01
++
++struct qperi_event_hdr {
++	u8 host_id;
++	u8 evt;
++	u8 plen;
++} __packed;
++
++struct qperi_cmd_event {
++	struct qperi_event_hdr hdr;
++	u8 ev_class;
++	u8 ev_type;
++	union {
++		struct {
++			u8 status;
++			u8 ncmd;
++			__le16 opcode;
++		} __packed cs;
++		struct {
++			u8 ncmd;
++			__le16 opcode;
++			u8 status;
++			u8 sub_opcode;
++		} __packed cc;
++	};
++} __packed;
++
+ /* HCI_IBS protocol messages */
+ #define HCI_IBS_SLEEP_IND	0xFE
+ #define HCI_IBS_WAKE_IND	0xFD
+@@ -169,6 +204,7 @@
+ 
+ 	u16 fw_version;
+ 	u16 controller_id;
++	u8 recv_pkts_count;
+ 	/* For debugging purpose */
+ 	u64 ibs_sent_wacks;
+ 	u64 ibs_sent_slps;
+@@ -233,6 +269,7 @@
+ 	const char *firmware_name[2];
+ };
+ 
++static u8 qca_recv_pkts_count(enum qca_btsoc_type soc_type);
+ static int qca_regulator_enable(struct qca_serdev *qcadev);
+ static void qca_regulator_disable(struct qca_serdev *qcadev);
+ static void qca_power_off(struct hci_uart *hu);
+@@ -609,6 +646,7 @@
+ 	init_waitqueue_head(&qca->suspend_wait_q);
+ 
+ 	qca->hu = hu;
++	qca->recv_pkts_count = qca_recv_pkts_count(qca_soc_type(hu));
+ 	init_completion(&qca->drop_ev_comp);
+ 
+ 	/* Assume we start with both sides asleep -- extra wakes OK */
+@@ -1273,6 +1311,51 @@
+ 	.lsize = 0, \
+ 	.maxlen = HCI_MAX_IBS_SIZE
+ 
++/*
++ * A PERI response has an extra host ID before the event header. Treating
++ * it as HCI would lose framing and could consume a following HCI reply.
++ * WCN7860 only sends SET_BAUDRATE on this channel during UART setup.
++ */
++static int qca_recv_peri(struct hci_dev *hdev, struct sk_buff *skb)
++{
++	const struct qperi_cmd_event *ev = (const void *)skb->data;
++	int err = -EPROTO;
++
++	if (skb->len < offsetofend(struct qperi_cmd_event, ev_type) ||
++	    ev->hdr.host_id || ev->hdr.evt != HCI_EV_VENDOR ||
++	    ev->ev_class != QPERI_EV_CLASS_PERI)
++		goto out;
++
++	switch (ev->ev_type) {
++	case PERI_EV_CMD_STATUS:
++		if (skb->len != offsetofend(struct qperi_cmd_event, cs) ||
++		    le16_to_cpu(ev->cs.opcode) != QPERI_OP_GENERIC)
++			break;
++		err = ev->cs.status ? -EIO : 0;
++		break;
++	case PERI_EV_CMD_COMPLETE:
++		if (skb->len < offsetofend(struct qperi_cmd_event, cc) ||
++		    le16_to_cpu(ev->cc.opcode) != QPERI_OP_GENERIC ||
++		    ev->cc.sub_opcode != PGEN_SET_BAUDRATE)
++			break;
++
++		/* SET_BAUDRATE reports success as 1 in command complete. */
++		err = ev->cc.status == PGEN_BAUDRATE_SUCCESS ? 0 : -EIO;
++		if (!err)
++			bt_dev_info(hdev, "PERI baudrate change confirmed");
++		break;
++	}
++
++out:
++	/* H4 ignores the callback return value, so report rejected events. */
++	if (err)
++		bt_dev_err(hdev, "Invalid PERI response (%d): %*ph", err,
++			   min_t(unsigned int, skb->len, sizeof(*ev)), skb->data);
++	kfree_skb(skb);
++
++	return err;
++}
++
+ static const struct h4_recv_pkt qca_recv_pkts[] = {
+ 	{ H4_RECV_ACL,             .recv = qca_recv_acl_data },
+ 	{ H4_RECV_SCO,             .recv = hci_recv_frame    },
+@@ -1281,8 +1364,20 @@
+ 	{ QCA_IBS_WAKE_IND_EVENT,  .recv = qca_ibs_wake_ind  },
+ 	{ QCA_IBS_WAKE_ACK_EVENT,  .recv = qca_ibs_wake_ack  },
+ 	{ QCA_IBS_SLEEP_IND_EVENT, .recv = qca_ibs_sleep_ind },
++	/* Keep the optional PERI entry last for qca_recv_pkts_count(). */
++	{ .type = QPERI_EVENT_PKT,
++	  .hlen = sizeof(struct qperi_event_hdr),
++	  .loff = offsetof(struct qperi_event_hdr, plen),
++	  .lsize = 1,
++	  .maxlen = HCI_MAX_EVENT_SIZE + 1,
++	  .recv = qca_recv_peri },
+ };
+ 
++static u8 qca_recv_pkts_count(enum qca_btsoc_type soc_type)
++{
++	return ARRAY_SIZE(qca_recv_pkts) - (soc_type != QCA_WCN7860);
++}
++
+ static int qca_recv(struct hci_uart *hu, const void *data, int count)
+ {
+ 	struct qca_data *qca = hu->priv;
+@@ -1291,7 +1386,7 @@
+ 		return -EUNATCH;
+ 
+ 	qca->rx_skb = h4_recv_buf(hu, qca->rx_skb, data, count,
+-				  qca_recv_pkts, ARRAY_SIZE(qca_recv_pkts));
++				  qca_recv_pkts, qca->recv_pkts_count);
+ 	if (IS_ERR(qca->rx_skb)) {
+ 		int err = PTR_ERR(qca->rx_skb);
+ 		bt_dev_err(hu->hdev, "Frame reassembly failed (%d)", err);
+@@ -1413,9 +1508,9 @@
+ {
+ 	struct qca_data *qca = hu->priv;
+ 	struct sk_buff *skb;
+-	u8 cmd[] = { 0x31, 0x00, 0xf1, 0xff, 0x02, 0x02, 0x00 };
+-
+-	cmd[6] = qca_get_baudrate_value(baudrate);
++	u8 cmd[] = { QPERI_COMMAND_PKT, 0, QPERI_OP_GENERIC & 0xff,
++		     QPERI_OP_GENERIC >> 8, 2, PGEN_SET_BAUDRATE,
++		     qca_get_baudrate_value(baudrate) };
+ 
+ 	if (!hu->serdev)
+ 		return -ENODEV;

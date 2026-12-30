@@ -1,0 +1,190 @@
+Subject: [PATCH] power: supply: read Dodge pack cycles and SOH from the ADSP gauge
+
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -360,6 +360,16 @@
+ 
+ 	bool service_up;
+ 
++	/* OPlus ADSP gauge. The transport mutex also protects the cache. */
++	bool op13_gauge;
++	bool op13_gauge_pending;
++	bool op13_gauge_blocked;
++	bool op13_gauge_valid;
++	struct completion op13_gauge_ack;
++	unsigned long op13_gauge_expires;
++	u32 op13_cycles;
++	u32 op13_soh;
++
+ 	/* Optional phone-only requests; ambiguity forbids reuse in this boot. */
+ 	spinlock_t op13_otg_lock;
+ 	struct completion op13_otg_ack;
+@@ -616,6 +626,87 @@
+ 	return ret;
+ }
+ 
++/*
++ * OnePlusOSS SM8750 charger/v2/charger_ic/oplus_hal_adsp.{c,h}:
++ * oem_read_buffer(), fg_sm8350_get_battery_cc() and _soh(). These are
++ * pack readings, not per-cell counters or the separately stored UI data.
++ */
++#define OP13_GAUGE_READ	0x10000
++#define OP13_GAUGE_BYTES	512
++
++static bool op13_gauge_decode(const void *data, size_t len, u32 *cycles, u32 *soh)
++{
++	const u8 *p = data;
++	u32 size, cc, health;
++
++	/* The byte count follows the entire fixed 128-word array. */
++	if (len != 12 + OP13_GAUGE_BYTES + 4 ||
++	    op13_otg_le32(p) != PMIC_GLINK_OWNER_BATTMGR ||
++	    op13_otg_le32(p + 4) != PMIC_GLINK_REQ_RESP ||
++	    op13_otg_le32(p + 8) != OP13_GAUGE_READ)
++		return false;
++
++	size = op13_otg_le32(p + 12 + OP13_GAUGE_BYTES);
++	if (size < 9 * 4 || size > OP13_GAUGE_BYTES || size % 4)
++		return false;
++
++	cc = op13_otg_le32(p + 12 + 7 * 4);
++	health = op13_otg_le32(p + 12 + 8 * 4);
++	if (cc >= 0xffff || !health || health > 100)
++		return false;
++
++	*cycles = cc;
++	*soh = health;
++	return true;
++}
++
++static int op13_gauge_get(struct qcom_battmgr *b, enum power_supply_property prop,
++			  union power_supply_propval *val)
++{
++	__le32 req[] = { cpu_to_le32(PMIC_GLINK_OWNER_BATTMGR),
++			 cpu_to_le32(PMIC_GLINK_REQ_RESP),
++			 cpu_to_le32(OP13_GAUGE_READ),
++			 cpu_to_le32(OP13_GAUGE_BYTES) };
++	unsigned long flags;
++	int ret = -ENODATA;
++
++	/* One outstanding request across battery, USB, OTG and gauge. */
++	mutex_lock(&b->lock);
++	spin_lock_irqsave(&b->op13_otg_lock, flags);
++	if (!b->service_up || b->op13_otg_stopping || b->op13_gauge_blocked ||
++	    !b->op13_otg_auto_notifications_ready)
++		goto out;
++	if (b->op13_gauge_expires && time_before(jiffies, b->op13_gauge_expires))
++		goto cached;
++
++	reinit_completion(&b->op13_gauge_ack);
++	b->op13_gauge_valid = false;
++	b->op13_gauge_pending = true;
++	spin_unlock_irqrestore(&b->op13_otg_lock, flags);
++	if (!pmic_glink_send(b->client, req, sizeof(req)))
++		wait_for_completion_timeout(&b->op13_gauge_ack, msecs_to_jiffies(500));
++	spin_lock_irqsave(&b->op13_otg_lock, flags);
++	if (b->op13_gauge_pending) {
++		/* No transaction ID. A late response must never satisfy a retry. */
++		b->op13_gauge_pending = false;
++		b->op13_gauge_blocked = true;
++		dev_warn(b->dev, "OPlus gauge unavailable, disabling optional reads\n");
++		goto out;
++	}
++	/* Demand-driven only. Back off while the gauge is initializing. */
++	b->op13_gauge_expires = jiffies + (b->op13_gauge_valid ? 3600 : 60) * HZ;
++cached:
++	if (b->service_up && b->op13_gauge_valid) {
++		val->intval = prop == POWER_SUPPLY_PROP_CYCLE_COUNT ?
++			      b->op13_cycles : b->op13_soh;
++		ret = 0;
++	}
++out:
++	spin_unlock_irqrestore(&b->op13_otg_lock, flags);
++	mutex_unlock(&b->lock);
++	return ret;
++}
++
+ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
+ 					 enum power_supply_property psp,
+ 					 union power_supply_propval *val)
+@@ -626,6 +717,14 @@
+ 
+ 	if (!battmgr->service_up)
+ 		return -EAGAIN;
++
++	if (battmgr->op13_gauge) {
++		if (psp == POWER_SUPPLY_PROP_CYCLE_COUNT ||
++		    psp == POWER_SUPPLY_PROP_STATE_OF_HEALTH)
++			return op13_gauge_get(battmgr, psp, val);
++		if (psp == POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN)
++			return -ENODATA;
++	}
+ 
+ 	if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
+ 	    battmgr->variant == QCOM_BATTMGR_X1E80100)
+@@ -1727,6 +1826,18 @@
+ 	if (!data || len < sizeof(*hdr))
+ 		return;
+ 	opcode = le32_to_cpu(hdr->opcode);
++	/* Consume even a late/malformed OEM reply before the generic ACK. */
++	if (battmgr->op13_gauge && opcode == OP13_GAUGE_READ) {
++		spin_lock_irqsave(&battmgr->op13_otg_lock, flags);
++		if (battmgr->op13_gauge_pending) {
++			battmgr->op13_gauge_valid = op13_gauge_decode(data, len,
++				&battmgr->op13_cycles, &battmgr->op13_soh);
++			battmgr->op13_gauge_pending = false;
++			complete(&battmgr->op13_gauge_ack);
++		}
++		spin_unlock_irqrestore(&battmgr->op13_otg_lock, flags);
++		return;
++	}
+ 	if (op13_otg_auto_notification(battmgr, data, len))
+ 		return;
+ 
+@@ -2080,6 +2191,13 @@
+ 		    READ_ONCE(battmgr->op13_otg_pending))
+ 			WRITE_ONCE(battmgr->op13_otg_poisoned, true);
+ 		WRITE_ONCE(battmgr->op13_otg_auto_notifications_ready, false);
++		battmgr->op13_gauge_expires = 0;
++		battmgr->op13_gauge_valid = false;
++		if (battmgr->op13_gauge_pending) {
++			battmgr->op13_gauge_blocked = true;
++			battmgr->op13_gauge_pending = false;
++			complete(&battmgr->op13_gauge_ack);
++		}
+ 		WRITE_ONCE(battmgr->service_up, false);
+ 	}
+ 	spin_unlock_irqrestore(&battmgr->op13_otg_lock, flags);
+@@ -2120,6 +2238,9 @@
+ 					 enum power_supply_property psp)
+ {
+ 	switch (psp) {
++	/* The reported design capacity does not describe this dual-cell pack. */
++	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
++		return battmgr->op13_gauge;
+ 	/* Leave POWER_NOW out rather than report a value that is not one */
+ 	case POWER_SUPPLY_PROP_POWER_NOW:
+ 		return battmgr->quirks & QCOM_BATTMGR_QUIRK_NO_BATT_POWER_NOW;
+@@ -2140,7 +2261,8 @@
+ 	struct power_supply_desc *copy;
+ 	size_t i, n = 0;
+ 
+-	if (!(battmgr->quirks & (QCOM_BATTMGR_QUIRK_NO_BATT_POWER_NOW |
++	if (!battmgr->op13_gauge &&
++	    !(battmgr->quirks & (QCOM_BATTMGR_QUIRK_NO_BATT_POWER_NOW |
+ 				 QCOM_BATTMGR_QUIRK_NO_CHARGE_CONTROL)))
+ 		return desc;
+ 
+@@ -2210,6 +2332,12 @@
+ 	if (match)
+ 		battmgr->quirks = (unsigned long)match->data;
+ 
++	/* ABL rewrites the board compatible. Keep the exact handset gate. */
++	battmgr->op13_gauge = (battmgr->variant == QCOM_BATTMGR_SM8350 ||
++			       battmgr->variant == QCOM_BATTMGR_SM8550) &&
++			      (of_machine_is_compatible("oneplus,dodge") || op13_otg_machine());
++	init_completion(&battmgr->op13_gauge_ack);
++
+ 	ret = qcom_battmgr_charge_control_thresholds_init(battmgr);
+ 	if (ret < 0)
+ 		return dev_err_probe(dev, ret,

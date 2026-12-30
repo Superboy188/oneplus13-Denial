@@ -148,12 +148,14 @@ rollback:
 }
 
 /* Start only after arm and observed 0/0; never enable VBUS before current readback. */
-static inline int op13_otg_supply_start(struct op13_otg_supply_lease *lease,
-					const struct op13_otg_supply_io *io)
+static inline int op13_otg_supply_start_limit(struct op13_otg_supply_lease *lease,
+					const struct op13_otg_supply_io *io,
+					unsigned int limit_ma)
 {
 	unsigned int vbus, current_ma;
 
-	if (lease->state != OP13_OTG_SUPPLY_ARMED ||
+	if ((limit_ma != 500U && limit_ma != OP13_OTG_SUPPLY_CURRENT_TARGET) ||
+	    lease->state != OP13_OTG_SUPPLY_ARMED ||
 	    !io->transport_healthy(io->context) ||
 	    io->get(io->context, 24U, &vbus) ||
 	    io->get(io->context, 64U, &current_ma) ||
@@ -163,10 +165,10 @@ static inline int op13_otg_supply_start(struct op13_otg_supply_lease *lease,
 	lease->saved_vbus = vbus;
 	lease->saved_current = current_ma;
 	lease->dirty_current = 1U;
-	if (io->set(io->context, 64U, OP13_OTG_SUPPLY_CURRENT_TARGET) ||
+	if (io->set(io->context, 64U, limit_ma) ||
 	    !io->transport_healthy(io->context) ||
 	    io->get(io->context, 64U, &current_ma) ||
-	    current_ma != OP13_OTG_SUPPLY_CURRENT_TARGET ||
+	    current_ma != limit_ma ||
 	    io->expired(io->context))
 		goto rollback;
 	lease->dirty_vbus = 1U;
@@ -181,6 +183,12 @@ rollback:
 	/* A poisoned/ambiguous transport makes restoration UNKNOWN and sends no SET. */
 	op13_otg_supply_restore(lease, io);
 	return -1;
+}
+
+static inline int op13_otg_supply_start(struct op13_otg_supply_lease *lease,
+					const struct op13_otg_supply_io *io)
+{
+	return op13_otg_supply_start_limit(lease, io, OP13_OTG_SUPPLY_CURRENT_TARGET);
 }
 
 #endif

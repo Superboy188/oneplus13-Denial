@@ -59,6 +59,10 @@ struct aw88461 {
 	unsigned int volume;
 	unsigned int profile_volume;
 	unsigned int profile_txen;
+	const struct aw_sec_data_desc *profiles[2];
+	unsigned int profile;
+	unsigned int i2s;
+	bool params_valid;
 	bool enabled;
 	bool running;
 	bool powered;
@@ -214,9 +218,9 @@ static int aw88461_load_profile(struct aw88461 *amp)
 	struct aw_device *aw_dev = &amp->aw_dev;
 	const struct firmware *fw;
 	struct aw_container *cfg;
-	struct aw_sec_data_desc *regs = NULL;
+	struct aw_sec_data_desc *regs;
 	const char *name;
-	unsigned int i, address, value;
+	unsigned int i, slot;
 	int ret;
 
 	ret = device_property_read_string(aw_dev->dev, "firmware-name", &name);
@@ -246,17 +250,48 @@ static int aw88461_load_profile(struct aw88461 *amp)
 	ret = aw88395_dev_cfg_load(aw_dev, cfg);
 	if (ret)
 		goto release;
+	ret = -EINVAL;
 	for (i = 0; i < aw_dev->prof_info.count; i++) {
 		struct aw_prof_desc *profile = &aw_dev->prof_info.prof_desc[i];
 
-		if (profile->id == AW88395_PROFILE_MUSIC) {
-			regs = &profile->sec_desc[AW88395_DATA_TYPE_REG];
-			break;
-		}
+		if (profile->id == AW88395_PROFILE_MUSIC)
+			slot = 0;
+		else if (profile->id == AW88395_PROFILE_RECEIVER)
+			slot = 1;
+		else
+			goto release;
+		regs = &profile->sec_desc[AW88395_DATA_TYPE_REG];
+		if (amp->profiles[slot] || !regs->data || !regs->len || regs->len % 4)
+			goto release;
+		amp->profiles[slot] = regs;
 	}
-	ret = -EINVAL;
-	if (!regs || !regs->len || regs->len % 4)
-		goto release;
+	if (amp->profiles[0] && amp->profiles[1])
+		ret = 0;
+release:
+	release_firmware(fw);
+	return ret;
+}
+
+/* Caller owns amp->lock or is probing. Keep reset, mute and power-down
+ * sequencing identical across profiles, even with an open playback PCM.
+ */
+static int aw88461_apply_profile(struct aw88461 *amp, unsigned int index)
+{
+	struct aw_device *aw_dev = &amp->aw_dev;
+	const struct aw_sec_data_desc *regs;
+	unsigned int i, address, value;
+	int ret;
+
+	if (index >= ARRAY_SIZE(amp->profiles) || (index && aw_dev->channel))
+		return -EINVAL;
+	if (amp->faulted)
+		return -EIO;
+	if (amp->powered || READ_ONCE(amp->enabled))
+		return -EBUSY;
+	regs = amp->profiles[index];
+	if (!regs)
+		return -EINVAL;
+
 	/* Validate the entire section before writing any of its registers. */
 	for (i = 0; i < regs->len; i += 4) {
 		address = get_unaligned_le16(regs->data + i);
@@ -267,11 +302,11 @@ static int aw88461_load_profile(struct aw88461 *amp)
 		      (address >= 0x30 && address <= 0x38) ||
 		      (address >= 0x3a && address <= 0x3f) ||
 		      (address >= 0x50 && address <= 0x6d)))
-			goto release;
+			return -EINVAL;
 	}
 	ret = regmap_write(aw_dev->regmap, AW88461_ID, AW88461_SOFT_RESET);
 	if (ret)
-		goto release;
+		return aw88461_fault(amp, ret);
 	usleep_range(1000, 1200);
 	for (i = 0; i < regs->len; i += 4) {
 		address = get_unaligned_le16(regs->data + i);
@@ -293,11 +328,17 @@ static int aw88461_load_profile(struct aw88461 *amp)
 		}
 		ret = regmap_write(aw_dev->regmap, address, value);
 		if (ret)
-			goto release;
+			return aw88461_fault(amp, ret);
 	}
-release:
-	release_firmware(fw);
-	return ret;
+	/* A profile reset also overwrites the active DAI frame format. */
+	if (amp->params_valid) {
+		ret = regmap_update_bits(aw_dev->regmap, AW88461_I2SCTRL1,
+					 GENMASK(9, 0), amp->i2s);
+		if (ret)
+			return aw88461_fault(amp, ret);
+	}
+	amp->profile = index;
+	return 0;
 }
 
 static int aw88461_hw_params(struct snd_pcm_substream *substream,
@@ -326,9 +367,10 @@ static int aw88461_hw_params(struct snd_pcm_substream *substream,
 	guard(mutex)(&amp->lock);
 	if (amp->faulted)
 		return -EIO;
+	amp->i2s = FIELD_PREP(GENMASK(7, 6), width) | FIELD_PREP(GENMASK(5, 4), frame) | 8;
+	amp->params_valid = true;
 	ret = regmap_update_bits(amp->aw_dev.regmap, AW88461_I2SCTRL1,
-				 GENMASK(9, 0), FIELD_PREP(GENMASK(7, 6), width) |
-				 FIELD_PREP(GENMASK(5, 4), frame) | 8);
+				 GENMASK(9, 0), amp->i2s);
 	return ret ? aw88461_fault(amp, ret) : 0;
 }
 
@@ -419,6 +461,48 @@ static int aw88461_volume_put(struct snd_kcontrol *kcontrol,
 	return 1;
 }
 
+static const char * const aw88461_profiles[] = { "Music", "Receiver" };
+static SOC_ENUM_SINGLE_EXT_DECL(aw88461_profile_enum, aw88461_profiles);
+
+static int aw88461_profile_get(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_value *value)
+{
+	struct aw88461 *amp = snd_soc_component_get_drvdata(snd_kcontrol_chip(kcontrol));
+
+	guard(mutex)(&amp->lock);
+	value->value.enumerated.item[0] = amp->profile;
+	return 0;
+}
+
+static int aw88461_profile_put(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_value *value)
+{
+	struct aw88461 *amp = snd_soc_component_get_drvdata(snd_kcontrol_chip(kcontrol));
+	unsigned int index = value->value.enumerated.item[0];
+	int ret;
+
+	guard(mutex)(&amp->lock);
+	if (amp->faulted)
+		return -EIO;
+	if (index == amp->profile)
+		return 0;
+	ret = aw88461_apply_profile(amp, index);
+	return ret ?: 1;
+}
+
+static const struct snd_kcontrol_new aw88461_profile_control =
+	SOC_ENUM_EXT("Profile", aw88461_profile_enum, aw88461_profile_get, aw88461_profile_put);
+
+static int aw88461_component_probe(struct snd_soc_component *component)
+{
+	struct aw88461 *amp = snd_soc_component_get_drvdata(component);
+
+	/* Only channel 0 is wired to the earpiece. */
+	if (amp->aw_dev.channel)
+		return 0;
+	return snd_soc_add_component_controls(component, &aw88461_profile_control, 1);
+}
+
 static const struct snd_kcontrol_new aw88461_controls[] = {
 	SOC_SINGLE_EXT("Playback Volume", SND_SOC_NOPM, 0, AW88461_TEST_VOLUME_MAX, 0,
 		       aw88461_volume_get, aw88461_volume_put),
@@ -461,19 +545,28 @@ static void aw88461_cancel_work(void *data)
 	disable_work_sync(&amp->start_work);
 }
 
+/* Inverted virtual DAPM controls start connected (zero backing value).
+ * Each codec still powers up only with an active playback path.
+ */
+static const struct snd_kcontrol_new aw88461_switch =
+	SOC_DAPM_SINGLE("Switch", SND_SOC_NOPM, 0, 1, 1);
+
 static const struct snd_soc_dapm_widget aw88461_widgets[] = {
 	SND_SOC_DAPM_AIF_IN("AIFIN", "Playback", 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_PGA_E("Amplifier", SND_SOC_NOPM, 0, 0, NULL, 0,
 			   aw88461_event, SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD),
+	SND_SOC_DAPM_SWITCH("Output", SND_SOC_NOPM, 0, 0, &aw88461_switch),
 	SND_SOC_DAPM_OUTPUT("OUT"),
 };
 
 static const struct snd_soc_dapm_route aw88461_routes[] = {
 	{ "Amplifier", NULL, "AIFIN" },
-	{ "OUT", NULL, "Amplifier" },
+	{ "Output", "Switch", "Amplifier" },
+	{ "OUT", NULL, "Output" },
 };
 
 static const struct snd_soc_component_driver aw88461_component = {
+	.probe = aw88461_component_probe,
 	.controls = aw88461_controls,
 	.num_controls = ARRAY_SIZE(aw88461_controls),
 	.dapm_widgets = aw88461_widgets,
@@ -548,6 +641,8 @@ static int aw88461_probe(struct i2c_client *client)
 	if (id != AW88461_CHIP_ID)
 		return dev_err_probe(&client->dev, -ENODEV, "unexpected chip ID %#x\n", id);
 	ret = aw88461_load_profile(amp);
+	if (!ret)
+		ret = aw88461_apply_profile(amp, 0);
 	if (ret)
 		return dev_err_probe(&client->dev, ret, "amplifier profile load failed\n");
 	ret = devm_device_add_group(&client->dev, &aw88461_group);

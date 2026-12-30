@@ -65,12 +65,34 @@ class DesktopAudio(unittest.TestCase):
 
     def test_phone_ucm_uses_qualified_mi2s_and_restores_mute(self):
         text=(R/'devices/oneplus13/audio/HiFi.conf').read_text()
-        self.assertIn("name='Secondary MI2S Audio Mixer MultiMedia1' 1,1",text)
-        self.assertIn("name='Secondary MI2S Audio Mixer MultiMedia1' 0,0",text)
+        verb, speaker = text.split('SectionDevice."Speaker"')
+        enable, disable = verb.split('DisableSequence')
+        self.assertIn("name='Secondary MI2S Audio Mixer MultiMedia1' 1,1",enable.split('EnableSequence')[1])
+        self.assertIn("name='Secondary MI2S Audio Mixer MultiMedia1' 0,0",disable)
+        self.assertNotIn('Playback Volume',verb)
+        self.assertNotIn('Secondary MI2S Audio Mixer MultiMedia1',speaker)
         for channel in (0,1):
-            self.assertIn("name='Amp"+str(channel)+" Playback Volume' 1023",text)
-            self.assertIn("name='Amp"+str(channel)+" Playback Volume' 0",text)
+            self.assertIn("name='Amp"+str(channel)+" Playback Volume' 1023",speaker)
+            self.assertIn("name='Amp"+str(channel)+" Playback Volume' 0",speaker)
         self.assertNotIn('Secondary TDM',text)
+
+    def test_capture_requires_a_real_codec_and_disconnects_both_adcs(self):
+        text = (R / 'devices/oneplus13/audio/HiFi.conf').read_text()
+        guard, capture = text.split('SectionDevice."Mic"')
+        self.assertIn('Type ControlExists', guard)
+        self.assertIn("Control \"name='ADC4 MUX'\"", guard)
+        for state in ('1,1', '0,0'):
+            self.assertIn("name='MultiMedia3 Mixer TX_CODEC_DMA_TX_3' " + state, guard)
+        enable, disable = capture.split('DisableSequence')
+        for adc, dec, amic, port in ((1, 0, 1, 0), (4, 1, 5, 3)):
+            self.assertIn(f"name='ADC{adc} MUX' CH{adc}_AMIC{amic}", enable)
+            self.assertIn(f"name='TX SMIC MUX{dec}' SWR_MIC{port}", enable)
+            for name in (f'ADC{adc} Switch', f'ADC{adc}_MIXER Switch', f'TX_AIF1_CAP Mixer DEC{dec}'):
+                self.assertIn(f"name='{name}' 1", enable)
+                self.assertIn(f"name='{name}' 0", disable)
+        self.assertIn('CapturePCM "hw:${CardId},2"', capture)
+        self.assertIn('CaptureChannels 2', capture)
+        self.assertIn('CaptureRate 48000', capture)
 
     def test_desktop_volume_is_soft_and_never_amplifies_above_unity(self):
         text=(R/'devices/oneplus13/audio/95-oneplus13-desktop-audio.conf').read_text()

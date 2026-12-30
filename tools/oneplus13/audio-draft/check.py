@@ -14,6 +14,7 @@ def main():
     source=(here/'aw88461.c').read_text()
     defines='\n'.join(line for line in source.splitlines() if line.startswith('#define AW88461_'))
     body=source[source.index('static void aw88461_reset('):source.index('static int aw88461_load_profile(')]
+    body += source[source.index('static int aw88461_apply_profile('):source.index('static int aw88461_hw_params(')]
     generated=(here/'power-test-prefix.c').read_text()+'\n'+defines+'\n'+body+'\n'+(here/'power-test-main.c').read_text()
     (out/'power-test.c').write_text(generated)
     results=[]
@@ -22,11 +23,14 @@ def main():
         subprocess.run(['gcc','-std=gnu11','-Wall','-Wextra','-Werror','-g','-O1',
                         '-fsanitize=address,undefined','-fno-omit-frame-pointer','-I',str(here),
                         str(path),'-o',str(exe)],check=True)
-        run=subprocess.run([str(exe)],capture_output=True,text=True,check=True)
+        cmd = [str(exe)]
+        if name == 'power-test':
+            cmd.append(str(here.parents[2] / 'devices/oneplus13/audio/aw88461_acf.bin'))
+        run=subprocess.run(cmd, text=True, stdout=subprocess.PIPE, check=True)
         print(run.stdout,end='')
         results.append({'name':name,'returncode':run.returncode,'output':run.stdout.strip()})
     files=['aw88461.c','aw88461-profile.h','power-test-prefix.c','power-test-main.c','profile-test.c','check.py']
-    report={'scope':'OFFLINE_SYNTHETIC_ONLY','phone_operations':0,'audio_supported':False,
+    report={'scope':'OFFLINE_ACF_AND_SIMULATED_IO','phone_operations':0,'audio_supported':False,
             'stream_eligible':False,'generated_from_actual_driver':True,'tests':results,
             'source_sha256':{n:hashlib.sha256((here/n).read_bytes()).hexdigest() for n in files},
             'generated_power_sha256':hashlib.sha256(generated.encode()).hexdigest()}

@@ -9,7 +9,7 @@ import struct
 from stock import Fdt
 
 
-def inspect(blob):
+def inspect(blob, *, combined=False):
     tree = Fdt(blob)
     def cells(data):
         if len(data) % 4:
@@ -44,7 +44,7 @@ def inspect(blob):
         raise ValueError('AA569 must use single DSI0')
     if any(x in tree.nodes[dsi] for x in ['qcom,dual-dsi-mode', 'qcom,sync-dual-dsi']):
         raise ValueError('Unexpected bonded DSI')
-    if any(b'oneplus,dodge-s3910-lbp' in props.get('compatible', b'') for props in tree.nodes.values()):
+    if not combined and any(b'oneplus,dodge-s3910-lbp' in props.get('compatible', b'') for props in tree.nodes.values()):
         raise ValueError('Display-only candidate must not add touchscreen')
     for prop, name, voltage in [('vddio-supply', b'vreg_l12b_1p8\0', 1800000),
                                  ('vci-supply', b'vreg_l13b_3p0\0', 3000000)]:
@@ -84,7 +84,7 @@ def inspect(blob):
             'dtb_sha256': hashlib.sha256(blob).hexdigest(),
             'mdss_reset_and_static_spr_optin': True, 'single_dsi0_aa569': True,
             'supplies_gpio_te_and_endpoints_checked': True,
-            'vddr_gpio7_sid5_range8': True, 'display_only_touch_absent': True,
+            'vddr_gpio7_sid5_range8': True, 'display_only_touch_absent': not combined,
             'private_spr_profile_in_dtb': False}
 
 

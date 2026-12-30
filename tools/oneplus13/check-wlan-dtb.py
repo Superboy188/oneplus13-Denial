@@ -9,7 +9,7 @@ import struct
 from stock import Fdt, cells
 
 
-def inspect(blob):
+def inspect(blob, *, combined=False):
     tree = Fdt(blob)
     def enabled(path):
         return all(tree.nodes.get('/'.join(path.split('/')[:i]) or '/', {}).get('status', b'okay\0')
@@ -32,7 +32,7 @@ def inspect(blob):
     if not pcie.endswith('@1c00000') or not phy.endswith('@1c06000') or not wifi.startswith(pcie+'/'):
         raise ValueError('Wrong PCIe0/PHY/device hierarchy')
     for path, props in tree.nodes.items():
-        if enabled(path) and any(c in props.get('compatible', b'').split(b'\0') for c in
+        if not combined and enabled(path) and any(c in props.get('compatible', b'').split(b'\0') for c in
                 [b'qcom,sm8750-mdss', b'oneplus,dodge-aa569', b'oneplus,dodge-s3910-lbp', b'qcom,wcn7860-bt']):
             raise ValueError('WLAN-only tree must not enable display/touch/Bluetooth')
         if any(k in props for k in ['local-mac-address', 'mac-address', 'nvmem-cell-names', 'firmware-name']):
@@ -98,7 +98,7 @@ def inspect(blob):
     return {'scope': 'COMPILED_WLAN_WIRING_ONLY', 'hardware_tested': False,
             'dtb_sha256': hashlib.sha256(blob).hexdigest(), 'phone_six_rail_constraints': True,
             'enable_pmic_gpio_and_pcie0_checked': True, 'pmu_output_graph_checked': True,
-            'display_touch_bluetooth_absent': True, 'wlan_pin16_16ma_pullup': True,
+            'display_touch_bluetooth_absent': not combined, 'wlan_pin16_16ma_pullup': True,
             'firmware_board_revision_sar_verified': False, 'phy_rails_and_rf_clock_reference_only': True,
             'contains_owner_address_or_calibration': False}
 

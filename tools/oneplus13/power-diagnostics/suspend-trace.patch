@@ -1,0 +1,270 @@
+--- a/drivers/soc/qcom/rpmh-internal.h
++++ b/drivers/soc/qcom/rpmh-internal.h
+@@ -144,5 +144,6 @@
+ 
+ void rpmh_tx_done(const struct tcs_request *msg);
+ int rpmh_flush(struct rpmh_ctrlr *ctrlr);
++void op13_rpmh_result(struct rsc_drv *drv, int result);
+ 
+ #endif /* __RPM_INTERNAL_H__ */
+--- a/drivers/soc/qcom/rpmh-rsc.c
++++ b/drivers/soc/qcom/rpmh-rsc.c
+@@ -937,9 +937,14 @@
+ 	struct rsc_drv *drv = container_of(nfb, struct rsc_drv, genpd_nb);
+ 
+ 	/* We don't need to lock as genpd on/off are serialized */
+-	if ((action == GENPD_NOTIFY_PRE_OFF) &&
+-	    (rpmh_rsc_ctrlr_is_busy(drv) || rpmh_flush(&drv->client)))
+-		return NOTIFY_BAD;
++	if (action == GENPD_NOTIFY_PRE_OFF) {
++		int ret = rpmh_rsc_ctrlr_is_busy(drv) ? -EBUSY : rpmh_flush(&drv->client);
++
++		if (system_state == SYSTEM_SUSPEND)
++			op13_rpmh_result(drv, ret);
++		if (ret)
++			return NOTIFY_BAD;
++	}
+ 
+ 	return NOTIFY_OK;
+ }
+--- a/drivers/soc/qcom/rpmh.c
++++ b/drivers/soc/qcom/rpmh.c
+@@ -16,6 +16,7 @@
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+ #include <linux/types.h>
++#include <linux/suspend.h>
+ #include <linux/wait.h>
+ 
+ #include <soc/qcom/rpmh.h>
+@@ -417,6 +418,102 @@
+ 	return rpmh_rsc_write_ctrl_data(ctrlr_to_drv(ctrlr), &rpm_msg.msg);
+ }
+ 
++/*
++ * Diagnostic build only. Record the last system-domain attempt in RAM.
++ * No allocation, device reads or printing while the last CPU holds the lock.
++ * Equal votes and UINT_MAX (unset) are useful even when no TCS is emitted.
++ */
++static struct {
++	struct {
++		u32 addr, sleep, wake;
++	} single[256];
++	struct {
++		u32 addr, data, state;
++	} batch[2 * MAX_TCS_SLOTS];
++	unsigned int singles, batches, attempts;
++	int result;
++	bool captured, dirty, truncated;
++} op13;
++
++static void op13_capture_votes(struct rpmh_ctrlr *ctrlr)
++{
++	struct batch_cache_req *batch;
++	struct cache_req *p;
++	unsigned int i, j;
++
++	lockdep_assert_held(&ctrlr->cache_lock);
++	op13.captured = true;
++	op13.dirty = ctrlr->dirty;
++	op13.singles = op13.batches = 0;
++	op13.truncated = false;
++	list_for_each_entry(p, &ctrlr->cache, list) {
++		if (op13.singles == ARRAY_SIZE(op13.single)) {
++			op13.truncated = true;
++			break;
++		}
++		op13.single[op13.singles++] = (typeof(op13.single[0])){
++			p->addr, p->sleep_val, p->wake_val
++		};
++	}
++	list_for_each_entry(batch, &ctrlr->batch_cache, list) {
++		for (i = 0; i < batch->count; i++) {
++			const struct tcs_request *msg = &batch->rpm_msgs[i].msg;
++
++			for (j = 0; j < msg->num_cmds; j++) {
++				if (op13.batches == ARRAY_SIZE(op13.batch)) {
++					op13.truncated = true;
++					return;
++				}
++				op13.batch[op13.batches++] = (typeof(op13.batch[0])){
++					msg->cmds[j].addr, msg->cmds[j].data, msg->state
++				};
++			}
++		}
++	}
++}
++
++void op13_rpmh_result(struct rsc_drv *drv, int result)
++{
++	if (strcmp(drv->name, "apps_rsc"))
++		return;
++
++	op13.attempts++;
++	op13.result = result;
++}
++
++static int op13_rpmh_report(struct notifier_block *nb, unsigned long event, void *data)
++{
++	unsigned int i;
++
++	if (event == PM_SUSPEND_PREPARE)
++		memset(&op13, 0, sizeof(op13));
++	if (event != PM_POST_SUSPEND)
++		return NOTIFY_DONE;
++
++	pr_info("op13-pm rsc attempts=%u ret=%d captured=%u dirty=%u singles=%u batches=%u truncated=%u\n",
++		op13.attempts, op13.result, op13.captured, op13.dirty,
++		op13.singles, op13.batches, op13.truncated);
++	for (i = 0; i < op13.singles; i++)
++		pr_info("op13-pm vote %x %x %x\n", op13.single[i].addr,
++			op13.single[i].sleep, op13.single[i].wake);
++	for (i = 0; i < op13.batches; i++)
++		pr_info("op13-pm batch %x %u %x\n", op13.batch[i].addr,
++			op13.batch[i].state, op13.batch[i].data);
++	pr_info("op13-pm end\n");
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block op13_rpmh_nb = {
++	.notifier_call = op13_rpmh_report,
++	.priority = -100,
++};
++
++static int __init op13_rpmh_init(void)
++{
++	return register_pm_notifier(&op13_rpmh_nb);
++}
++late_initcall(op13_rpmh_init);
++
+ /**
+  * rpmh_flush() - Flushes the buffered sleep and wake sets to TCSes
+  *
+@@ -440,6 +537,10 @@
+ 	 */
+ 	if (!spin_trylock(&ctrlr->cache_lock))
+ 		return -EBUSY;
++
++	if (system_state == SYSTEM_SUSPEND &&
++	    !strcmp(ctrlr_to_drv(ctrlr)->name, "apps_rsc"))
++		op13_capture_votes(ctrlr);
+ 
+ 	if (!ctrlr->dirty) {
+ 		pr_debug("Skipping flush, TCS has latest data.\n");
+--- a/drivers/interconnect/core.c
++++ b/drivers/interconnect/core.c
+@@ -15,6 +15,8 @@
+ #include <linux/list.h>
+ #include <linux/mutex.h>
+ #include <linux/slab.h>
++#include <linux/suspend.h>
++#include <linux/syscore_ops.h>
+ #include <linux/of.h>
+ #include <linux/overflow.h>
+ 
+@@ -1244,6 +1246,95 @@
+ }
+ EXPORT_SYMBOL_GPL(icc_sync_state);
+ 
++/*
++ * Take one snapshot after device noirq callbacks on the sole online CPU.
++ * Don't block or walk a list if an interrupted owner still holds a lock.
++ * Tag 0 also means ALWAYS in qcom_icc_aggregate(). Include initial bandwidth
++ * floors, which are independent of client requests until sync_state().
++ */
++static struct {
++	char node[64], client[48];
++	u32 tag, avg, peak;
++} op13_paths[128];
++static unsigned int op13_count;
++static bool op13_valid, op13_truncated;
++
++static void op13_add_path(struct icc_node *n, const char *client, u32 tag, u32 avg, u32 peak)
++{
++	unsigned int i = op13_count;
++
++	if (i == ARRAY_SIZE(op13_paths)) {
++		op13_truncated = true;
++		return;
++	}
++	strscpy(op13_paths[i].node, n->name ?: "?");
++	strscpy(op13_paths[i].client, client);
++	op13_paths[i].tag = tag;
++	op13_paths[i].avg = avg;
++	op13_paths[i].peak = peak;
++	op13_count++;
++}
++
++static int op13_icc_suspend(void *data)
++{
++	struct icc_provider *p;
++	struct icc_node *n;
++	struct icc_req *r;
++
++	op13_valid = false;
++	op13_count = 0;
++	op13_truncated = false;
++	if (pm_suspend_target_state != PM_SUSPEND_MEM ||
++	    mutex_is_locked(&icc_lock) || mutex_is_locked(&icc_bw_lock))
++		return 0;
++
++	list_for_each_entry(p, &icc_providers, provider_list) {
++		list_for_each_entry(n, &p->nodes, node_list) {
++			if (n->init_avg || n->init_peak)
++				op13_add_path(n, "init", 0, n->init_avg, n->init_peak);
++			hlist_for_each_entry(r, &n->req_list, req_node) {
++				if (!r->enabled || !(r->avg_bw || r->peak_bw) ||
++				    (r->tag && !(r->tag & BIT(2))))
++					continue;
++				op13_add_path(n, r->dev ? dev_name(r->dev) : "unknown",
++					      r->tag, r->avg_bw, r->peak_bw);
++			}
++		}
++	}
++	op13_valid = true;
++	return 0;
++}
++
++static const struct syscore_ops op13_icc_ops = {
++	.suspend = op13_icc_suspend,
++};
++
++static struct syscore op13_icc_core = { .ops = &op13_icc_ops };
++
++static int op13_icc_report(struct notifier_block *nb, unsigned long event, void *data)
++{
++	unsigned int i;
++
++	if (event == PM_SUSPEND_PREPARE) {
++		op13_count = 0;
++		op13_valid = op13_truncated = false;
++	}
++	if (event != PM_POST_SUSPEND)
++		return NOTIFY_DONE;
++
++	pr_info("op13-pm icc valid=%u paths=%u truncated=%u\n",
++		op13_valid, op13_count, op13_truncated);
++	for (i = 0; i < op13_count; i++)
++		pr_info("op13-pm path %s %s %u %u %u\n", op13_paths[i].node,
++			op13_paths[i].client, op13_paths[i].tag,
++			op13_paths[i].avg, op13_paths[i].peak);
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block op13_icc_nb = {
++	.notifier_call = op13_icc_report,
++};
++
+ static int __init icc_init(void)
+ {
+ 	struct device_node *root;
+@@ -1254,6 +1345,9 @@
+ 	fs_reclaim_release(GFP_KERNEL);
+ 
+ 	root = of_find_node_by_path("/");
++
++	if (!register_pm_notifier(&op13_icc_nb))
++		register_syscore(&op13_icc_core);
+ 
+ 	providers_count = of_count_icc_providers(root);
+ 	of_node_put(root);

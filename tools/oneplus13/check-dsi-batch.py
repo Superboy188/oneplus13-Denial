@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Execute real DSI group/packet/resource functions against host-only fault I/O."""
 import argparse
+from kernel_reference import kernel_identity
 import hashlib
 import importlib.util
 import json
@@ -16,13 +17,11 @@ def main():
     p.add_argument('--output', required=True, type=Path)
     p.add_argument('--sanitize', action='store_true')
     p.add_argument('--keep-source', type=Path)
+    p.add_argument('--upstream-7-4', action='store_true')
     a = p.parse_args()
     repo = Path(__file__).resolve().parents[2]
-    pin = json.loads((repo/'devices/oneplus13/source.json').read_text())['kernel']['commit']
-    def original(path):
-        return subprocess.check_output(['git', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false',
-            '-C', str(a.kernel_source), 'show', pin+':'+path]).decode()
-    assert subprocess.check_output(['git', '-C', str(a.kernel_source), 'rev-parse', 'HEAD'], text=True).strip() == pin
+    from kernel_reference import reference
+    pin, original = reference(a.kernel_source, a.upstream_7_4)
     spec = importlib.util.spec_from_file_location('display_check', Path(__file__).with_name('check-display.py'))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -78,6 +77,10 @@ def main():
     vectors += 'static const struct {size_t count,len;const u8 *bytes;} groups[] = {'
     vectors += ','.join(f'{{{n},{len(b)},expected_{i}}}' for i,(n,b) in enumerate(groups))+'};\n'
     template = (repo/'tests/dsi_batch_test.c').read_text()
+    if a.upstream_7_4:
+        flag = next(line for line in header.splitlines()
+                    if line.startswith('#define MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT'))
+        template = flag + '\n' + template
     source = template.replace('/* MIPI_TYPES */', original('include/video/mipi_display.h')+'\n'+types)
     source = source.replace('/* REAL_FUNCTIONS */', functions).replace('/* VECTORS */', vectors)
     with tempfile.TemporaryDirectory(prefix='oneplus13-dsi-batch-') as tmp:
@@ -92,7 +95,7 @@ def main():
         subprocess.run(command+[str(c), '-o', str(exe)], check=True)
         output = subprocess.check_output([str(exe)], text=True).strip()
     assert output == 'OK real DSI batches, resources, fault cleanup and legacy controls'
-    result = {'scope':'HOST_C_DSI_BATCH_ONLY', 'hardware_tested':False, 'kernel_commit':pin,
+    result = {'scope':'HOST_C_DSI_BATCH_ONLY', 'hardware_tested':False, **kernel_identity(pin),
         'sanitizers':a.sanitize, 'on_vendor_groups_match':13, 'on_packets':150,
         'max_group_bytes':max(len(b) for _,b in groups),
         'group_dma_sha256':[hashlib.sha256(b).hexdigest() for _,b in groups],

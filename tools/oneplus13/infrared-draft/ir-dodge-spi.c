@@ -17,7 +17,8 @@
 #include <media/rc-core.h>
 
 #define DODGE_IR_SPI_HZ 5000000U
-#define DODGE_IR_UV 3056000
+#define DODGE_IR_MIN_UV 2960000
+#define DODGE_IR_MAX_UV 3104000
 #define DODGE_IR_MAX_US 500000U
 #define DODGE_IR_MAX_EDGES 1024U
 
@@ -120,7 +121,7 @@ static int dodge_ir_tx(struct rc_dev *rc, unsigned int *durations,
 	if (ret)
 		goto unlock;
 	/* Shared-rail constraints must accept this vote; no constraint widening. */
-	ret = regulator_set_voltage(ir->supply, DODGE_IR_UV, DODGE_IR_UV);
+	ret = regulator_set_voltage(ir->supply, DODGE_IR_MIN_UV, DODGE_IR_MAX_UV);
 	if (ret)
 		goto free;
 	ret = regulator_enable(ir->supply);
@@ -128,17 +129,13 @@ static int dodge_ir_tx(struct rc_dev *rc, unsigned int *durations,
 		goto release_vote;
 	ir->supply_enabled = true;
 	ret = regulator_get_voltage(ir->supply);
-	if (ret != DODGE_IR_UV) {
+	if (ret < DODGE_IR_MIN_UV || ret > DODGE_IR_MAX_UV) {
 		ret = ret < 0 ? ret : -ERANGE;
 		goto power_off;
 	}
 	transfer.tx_buf = bytes;
 	transfer.len = length;
 	ret = spi_sync_transfer(ir->spi, &transfer, 1);
-	/* A reported different sample rate invalidates the generated waveform. */
-	if (!ret && transfer.effective_speed_hz &&
-	    transfer.effective_speed_hz != DODGE_IR_SPI_HZ)
-		ret = -ERANGE;
 
 power_off:
 	cleanup = regulator_disable(ir->supply);
@@ -197,9 +194,9 @@ static int dodge_ir_probe(struct spi_device *spi)
 	ir->supply = devm_regulator_get(dev, "irda_regulator");
 	if (IS_ERR(ir->supply))
 		return PTR_ERR(ir->supply);
-	ret = regulator_is_supported_voltage(ir->supply, DODGE_IR_UV, DODGE_IR_UV);
+	ret = regulator_is_supported_voltage(ir->supply, DODGE_IR_MIN_UV, DODGE_IR_MAX_UV);
 	if (ret <= 0)
-		return dev_err_probe(dev, ret ?: -ERANGE, "3.056 V supply constraint unavailable\n");
+		return dev_err_probe(dev, ret ?: -ERANGE, "L9B supply range unavailable\n");
 	ret = devm_add_action_or_reset(dev, dodge_ir_release, ir);
 	if (ret)
 		return ret;
@@ -221,7 +218,15 @@ static const struct of_device_id dodge_ir_match[] = {
 };
 MODULE_DEVICE_TABLE(of, dodge_ir_match);
 
+/* spi core emits spi:<name>, including for devices created from DT. */
+static const struct spi_device_id dodge_ir_ids[] = {
+	{ "dodge-ir-experimental" },
+	{}
+};
+MODULE_DEVICE_TABLE(spi, dodge_ir_ids);
+
 static struct spi_driver dodge_ir_driver = {
+	.id_table = dodge_ir_ids,
 	.probe = dodge_ir_probe,
 	.driver = { .name = "ir-dodge-spi", .of_match_table = dodge_ir_match },
 };

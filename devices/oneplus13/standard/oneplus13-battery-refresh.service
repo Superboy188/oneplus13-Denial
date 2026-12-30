@@ -1,0 +1,26 @@
+[Unit]
+Description=Refresh OnePlus 13 battery on resume and local unlock
+After=systemd-logind.service
+ConditionPathExists=/usr/bin/python3
+ConditionPathExists=/run/oneplus13/battery-refresh.py
+
+[Service]
+Type=exec
+ExecCondition=/usr/bin/python3 -I -c "from gi.repository import Gio, GLib"
+ExecStart=/usr/bin/python3 -I /run/oneplus13/battery-refresh.py
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ReadOnlyPaths=/sys
+ReadWritePaths=-/sys/class/power_supply/qcom-battmgr-bat/uevent
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

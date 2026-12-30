@@ -1,0 +1,154 @@
+Subject: [PATCH] Bluetooth: hci_qca: queue WCN7860 baud rate commands together
+
+The WCN7860 setup path enqueues WAKE_IND and PERI SET_BAUDRATE but
+neither enqueue kicks the UART writer. Sleeping after each enqueue
+cannot guarantee an on-wire delay. The generic baud rate command
+subsequently starts transmission of the entire queue.
+
+Build the same three frames in a single skb before the existing TX
+wakeup. Avoid leaving a partial command sequence on allocation failure.
+Keep the common serial drain, controller processing delay and host
+speed change. Do not block the speed change on a PERI response.
+
+Wait for the UART worker before draining serdev. If a short write leaves a
+pending skb, allow the normal write wakeup to resume it within the
+existing transfer timeout. Do not change host speed on a stalled TX.
+
+---
+diff --git a/drivers/bluetooth/hci_qca.c b/drivers/bluetooth/hci_qca.c
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -1440,25 +1440,55 @@
+ 	}
+ }
+ 
++/* A short serdev write leaves the rest in tx_skb, outside txq. */
++static int qca_wcn7860_wait_tx(struct hci_uart *hu)
++{
++	struct qca_data *qca = hu->priv;
++	unsigned long deadline = jiffies + CMD_TRANS_TIMEOUT;
++
++	for (;;) {
++		flush_work(&hu->write_work);
++		if (skb_queue_empty(&qca->txq) && !READ_ONCE(hu->tx_skb) &&
++		    !test_bit(HCI_UART_SENDING, &hu->tx_state))
++			return 0;
++		if (time_after_eq(jiffies, deadline))
++			return -ETIMEDOUT;
++		usleep_range(100, 200);
++	}
++}
++
+ static int qca_set_baudrate(struct hci_dev *hdev, uint8_t baudrate)
+ {
+ 	struct hci_uart *hu = hci_get_drvdata(hdev);
+ 	struct qca_data *qca = hu->priv;
++	enum qca_btsoc_type soc_type = qca_soc_type(hu);
++	const u8 cmd[] = { HCI_COMMAND_PKT, 0x48, 0xfc, 1, baudrate };
++	const u8 peri[] = { HCI_IBS_WAKE_IND, QPERI_COMMAND_PKT, 0,
++			    QPERI_OP_GENERIC & 0xff, QPERI_OP_GENERIC >> 8,
++			    2, PGEN_SET_BAUDRATE, baudrate };
+ 	struct sk_buff *skb;
+-	u8 cmd[] = { 0x01, 0x48, 0xFC, 0x01, 0x00 };
++	unsigned int len = sizeof(cmd);
+ 
+ 	if (baudrate > QCA_BAUDRATE_3200000)
+ 		return -EINVAL;
+ 
+-	cmd[4] = baudrate;
++	if (soc_type == QCA_WCN7860) {
++		if (!hu->serdev)
++			return -ENODEV;
++		len += sizeof(peri);
++	}
+ 
+-	skb = bt_skb_alloc(sizeof(cmd), GFP_KERNEL);
++	skb = bt_skb_alloc(len, GFP_KERNEL);
+ 	if (!skb) {
+ 		bt_dev_err(hdev, "Failed to allocate baudrate packet");
+ 		return -ENOMEM;
+ 	}
+ 
+-	/* Assign commands to change baudrate and packet type. */
++	/* Keep wake, PERI and HCI in wire order across short UART writes.
++	 * The PERI reply can arrive at the new speed, after RTS is restored.
++	 */
++	if (soc_type == QCA_WCN7860)
++		skb_put_data(skb, peri, sizeof(peri));
+ 	skb_put_data(skb, cmd, sizeof(cmd));
+ 	hci_skb_pkt_type(skb) = HCI_COMMAND_PKT;
+ 
+@@ -1466,16 +1496,22 @@
+ 	hci_uart_tx_wakeup(hu);
+ 
+ 	/* Wait for the baudrate change request to be sent */
++	if (soc_type == QCA_WCN7860) {
++		int ret = qca_wcn7860_wait_tx(hu);
+ 
+-	while (!skb_queue_empty(&qca->txq))
+-		usleep_range(100, 200);
++		if (ret)
++			return ret;
++	} else {
++		while (!skb_queue_empty(&qca->txq))
++			usleep_range(100, 200);
++	}
+ 
+ 	if (hu->serdev)
+ 		serdev_device_wait_until_sent(hu->serdev,
+ 		      CMD_TRANS_TIMEOUT);
+ 
+ 	/* Give the controller time to process the request */
+-	switch (qca_soc_type(hu)) {
++	switch (soc_type) {
+ 	case QCA_WCN3950:
+ 	case QCA_WCN3988:
+ 	case QCA_WCN3990:
+@@ -1504,34 +1540,6 @@
+ 		hci_uart_set_baudrate(hu, speed);
+ }
+ 
+-static int qca_wcn7860_set_baudrate(struct hci_uart *hu, unsigned int baudrate)
+-{
+-	struct qca_data *qca = hu->priv;
+-	struct sk_buff *skb;
+-	u8 cmd[] = { QPERI_COMMAND_PKT, 0, QPERI_OP_GENERIC & 0xff,
+-		     QPERI_OP_GENERIC >> 8, 2, PGEN_SET_BAUDRATE,
+-		     qca_get_baudrate_value(baudrate) };
+-
+-	if (!hu->serdev)
+-		return -ENODEV;
+-
+-	if (send_hci_ibs_cmd(HCI_IBS_WAKE_IND, hu) < 0)
+-		return -ENOMEM;
+-
+-	msleep(10);
+-
+-	skb = bt_skb_alloc(sizeof(cmd), GFP_KERNEL);
+-	if (!skb)
+-		return -ENOMEM;
+-
+-	skb_put_data(skb, cmd, sizeof(cmd));
+-	skb_queue_tail(&qca->txq, skb);
+-
+-	msleep(100);
+-
+-	return 0;
+-}
+-
+ static int qca_send_power_pulse(struct hci_uart *hu, bool on)
+ {
+ 	int timeout = CMD_TRANS_TIMEOUT;
+@@ -2166,12 +2174,6 @@
+ 		qca_set_speed(hu, QCA_INIT_SPEED);
+ 	}
+ 
+-	if (soc_type == QCA_WCN7860) {
+-		ret = qca_wcn7860_set_baudrate(hu, qca_get_speed(hu, QCA_OPER_SPEED));
+-		if (ret)
+-			goto out;
+-	}
+-
+ 	/* Setup user speed if needed */
+ 	speed = qca_get_speed(hu, QCA_OPER_SPEED);
+ 	if (speed) {

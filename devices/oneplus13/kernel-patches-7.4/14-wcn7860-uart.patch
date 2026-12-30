@@ -1,0 +1,50 @@
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -1409,34 +1409,6 @@
+ 		hci_uart_set_baudrate(hu, speed);
+ }
+ 
+-static int qca_wcn7860_set_baudrate(struct hci_uart *hu, unsigned int baudrate)
+-{
+-	struct qca_data *qca = hu->priv;
+-	struct sk_buff *skb;
+-	u8 cmd[] = { 0x31, 0x00, 0xf1, 0xff, 0x02, 0x02, 0x00 };
+-
+-	cmd[6] = qca_get_baudrate_value(baudrate);
+-
+-	if (!hu->serdev)
+-		return -ENODEV;
+-
+-	if (send_hci_ibs_cmd(HCI_IBS_WAKE_IND, hu) < 0)
+-		return -ENOMEM;
+-
+-	msleep(10);
+-
+-	skb = bt_skb_alloc(sizeof(cmd), GFP_KERNEL);
+-	if (!skb)
+-		return -ENOMEM;
+-
+-	skb_put_data(skb, cmd, sizeof(cmd));
+-	skb_queue_tail(&qca->txq, skb);
+-
+-	msleep(100);
+-
+-	return 0;
+-}
+-
+ static int qca_send_power_pulse(struct hci_uart *hu, bool on)
+ {
+ 	int timeout = CMD_TRANS_TIMEOUT;
+@@ -2071,12 +2043,6 @@
+ 		qca_set_speed(hu, QCA_INIT_SPEED);
+ 	}
+ 
+-	if (soc_type == QCA_WCN7860) {
+-		ret = qca_wcn7860_set_baudrate(hu, qca_get_speed(hu, QCA_OPER_SPEED));
+-		if (ret)
+-			goto out;
+-	}
+-
+ 	/* Setup user speed if needed */
+ 	speed = qca_get_speed(hu, QCA_OPER_SPEED);
+ 	if (speed) {

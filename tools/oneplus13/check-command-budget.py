@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Execute actual DPU budget/check/ICC functions; never measures frame timing."""
 import argparse
+from kernel_reference import kernel_identity
 import hashlib
 import importlib.util
 import json
@@ -41,6 +42,7 @@ def main():
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--sanitize', action='store_true')
     parser.add_argument('--native-dtb', required=True, type=Path)
+    parser.add_argument('--upstream-7-4', action='store_true')
     args = parser.parse_args()
     from stock import Fdt
     blob = args.native_dtb.read_bytes()
@@ -59,13 +61,11 @@ def main():
         try:native_opp_rates(fixture.to_blob())
         except (ValueError,KeyError):pass
         else:raise AssertionError('Invalid native OPP input accepted')
-    repo = Path(__file__).resolve().parents[2]
-    pin = json.loads((repo/'devices/oneplus13/source.json').read_text())['kernel']['commit']
-    if subprocess.check_output(['git', '-C', str(args.kernel_source), 'rev-parse', 'HEAD'], text=True).strip() != pin:
-        raise ValueError('Kernel pin mismatch')
+    from kernel_reference import reference
+    pin, original = reference(args.kernel_source, args.upstream_7_4)
     path = 'drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c'
     source = ((args.patched_source or args.kernel_source)/path).read_text()
-    baseline = subprocess.check_output(['git', '-C', str(args.kernel_source), 'show', pin+':'+path], text=True)
+    baseline = original(path)
     spec = importlib.util.spec_from_file_location('display_check', Path(__file__).with_name('check-display.py'))
     check = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(check)
@@ -73,8 +73,11 @@ def main():
     signatures = ['static int dpu_aa569_spr_scale(', 'static int dpu_aa569_spr_calc(', 'static int dpu_aa569_spr_budget(',
                   'int dpu_core_perf_crtc_check(', 'static int _dpu_core_perf_crtc_update_bus(']
     plane_source = ((args.patched_source or args.kernel_source)/'drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c').read_text()
-    baseline_plane = subprocess.check_output(['git', '-C', str(args.kernel_source), 'show',
-        pin+':drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c'], text=True)
+    baseline_plane = original('drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c')
+    if args.upstream_7_4:
+        # The new caller has a const atomic state. No calculation may change.
+        baseline_plane = baseline_plane.replace("struct dpu_sw_pipe_cfg *pipe_cfg)",
+                                                "const struct dpu_sw_pipe_cfg *pipe_cfg)")
     for signature in ['static u64 _dpu_plane_calc_bw(', 'static u64 _dpu_plane_calc_clk(']:
         if extract(plane_source, signature) != extract(baseline_plane, signature):
             raise ValueError('Original plane helpers must remain unchanged')
@@ -264,6 +267,21 @@ int main(void){
  CHECK(!dpu_core_perf_crtc_check(&crtc,&state.base));
  CHECK(state.new_perf.core_clk_rate==355764706&&state.new_perf.bw_ctl==3557647059ULL);
  CHECK(state.new_perf.core_clk_rate<=ACTUAL_MDP_OPP);
+ /* Overlay uses one pipe, the primary uses both halves. */
+ struct dpu_plane_state overlay=pstate;
+ overlay.base.src=(struct drm_rect){0,0,360<<16,120<<16};
+ overlay.base.dst=(struct drm_rect){180,1024,540,1144};
+ CHECK(!dpu_plane_split(&plane,&overlay.base,&state.base));
+ CHECK(!drm_rect_width(&overlay.pipe_cfg[1].src_rect));
+ state.base.planes[1]=&overlay.base;
+ CHECK(!dpu_core_perf_crtc_check(&crtc,&state.base));
+ CHECK(state.new_perf.bw_ctl==4447058824ULL && state.new_perf.core_clk_rate==355764706);
+ cfg.max_bw_high=4447058;
+ CHECK(dpu_core_perf_crtc_check(&crtc,&state.base)==-E2BIG);
+ overlay.base.visible=false;
+ CHECK(!dpu_core_perf_crtc_check(&crtc,&state.base) && state.new_perf.bw_ctl==3557647059ULL);
+ cfg.max_bw_high=28500000;
+ state.base.planes[1]=NULL;
  u64 limit=dpu_aa569_spr_max_pipe_rate(&kms.perf);
  struct dpu_core_perf_params boundary={.core_clk_rate=(limit*105+99)/100};
  CHECK(!dpu_aa569_spr_budget(&boundary,ACTUAL_MDP_OPP));
@@ -299,7 +317,7 @@ int main(void){
         subprocess.run(command+[str(c), '-o', str(exe)], check=True)
         subprocess.run([str(exe)], check=True)
     report = {'scope': 'HOST_C_DPU_COMMAND_BUDGET_ONLY', 'hardware_tested': False,
-              'kernel_commit': pin, 'sanitizers': args.sanitize,
+              **kernel_identity(pin), 'sanitizers': args.sanitize,
               'source_sha256': hashlib.sha256(source.encode()).hexdigest(),
               'nominal_refresh_hz': 120, 'stock_budget_us': 6800,
               'ceiling_multiplier': [125, 102], 'arithmetic_vectors': len(cases),

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Bounded stateful V4L2 AVC/NV12 test. Input is a generated public test card. */
+/* Bounded stateful V4L2 compressed video to NV12 test. Input is a generated public test card. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -26,7 +26,7 @@
 #define CAPTURE V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
 
 struct mapped { void *data; size_t length; };
-struct queue { enum v4l2_buf_type type; unsigned int count; bool streaming;
+struct queue { enum v4l2_buf_type type; uint32_t codec; unsigned int count; bool streaming;
                struct mapped buffers[MAX_BUFFERS]; };
 static const char *stage = "entry";
 
@@ -45,7 +45,7 @@ static double now(void)
 }
 
 static bool verify_luma(const uint8_t *data, size_t length, unsigned int stride,
-                        unsigned int top, unsigned int left)
+                        unsigned int top, unsigned int left, unsigned int phase)
 {
     const unsigned int values[4] = {81, 145, 41, 235};
     if (stride < WIDTH || stride > 2048 || top > 32 || left > 128 || left + WIDTH > stride)
@@ -56,10 +56,28 @@ static bool verify_luma(const uint8_t *data, size_t length, unsigned int stride,
         for (unsigned int bar = 0; bar < 4; bar++)
             for (unsigned int x = bar * 80 + 8; x < (bar + 1) * 80 - 8; x++) {
                 int difference = (int)data[(size_t)(y + top) * stride + x + left] -
-                                 (int)values[bar];
+                                 (int)values[(bar + phase) % 4];
                 if (difference < -6 || difference > 6) return false;
             }
     return true;
+}
+
+/* Generated interframe clips contain one little-endian length per access
+ * unit. Validate the whole sequence before opening the hardware. */
+static bool split_clip(uint8_t *data, size_t len, struct mapped units[16])
+{
+    for (unsigned int i = 0; i < 16; i++) {
+        if (len < 4) return false;
+        uint32_t bytes = (uint32_t)data[0] | ((uint32_t)data[1] << 8) |
+                         ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
+        len -= 4;
+        data += 4;
+        if (!bytes || bytes > 16384 || bytes > len) return false;
+        units[i] = (struct mapped){data, bytes};
+        data += bytes;
+        len -= bytes;
+    }
+    return len == 0;
 }
 
 static int selftest(void)
@@ -70,16 +88,29 @@ static int selftest(void)
     if (!data) return 1;
     for (unsigned int y = 0; y < HEIGHT; y++)
         for (unsigned int x = 0; x < WIDTH; x++) data[y * stride + x] = values[x / 80];
-    bool pass = verify_luma(data, bytes, stride, 0, 0) &&
-                !verify_luma(data, 20, stride, 0, 0) &&
-                !verify_luma(data, bytes, 319, 0, 0) &&
-                !verify_luma(data, bytes, stride, 33, 0) &&
-                !verify_luma(data, bytes, stride, 0, 128);
+    bool pass = verify_luma(data, bytes, stride, 0, 0, 0) &&
+                !verify_luma(data, bytes, stride, 0, 0, 1) &&
+                !verify_luma(data, 20, stride, 0, 0, 0) &&
+                !verify_luma(data, bytes, 319, 0, 0, 0) &&
+                !verify_luma(data, bytes, stride, 33, 0, 0) &&
+                !verify_luma(data, bytes, stride, 0, 128, 0);
     data[20 * stride + 20] += 7;
-    pass = pass && !verify_luma(data, bytes, stride, 0, 0);
+    pass = pass && !verify_luma(data, bytes, stride, 0, 0, 0);
     memset(data, 0, bytes);
-    pass = pass && !verify_luma(data, bytes, stride, 0, 0);
+    pass = pass && !verify_luma(data, bytes, stride, 0, 0, 0);
     free(data);
+    struct mapped units[16];
+    uint8_t packed[81] = {0};
+    for (unsigned int i = 0; i < 16; i++) packed[5*i] = 1;
+    pass = pass && split_clip(packed, 80, units) &&
+           units[15].data == packed + 79 && units[15].length == 1 &&
+           !split_clip(packed, 81, units);
+    for (size_t len = 0; len < 80; len++)
+        pass = pass && !split_clip(packed, len, units);
+    packed[75] = 0;
+    pass = pass && !split_clip(packed, 80, units);
+    packed[78] = 0x80;
+    pass = pass && !split_clip(packed, 80, units);
     if (pass) puts("VIDEO_PIXEL_VALIDATOR_SELFTEST_PASS_NO_DEVICE_OPEN");
     return pass ? 0 : 1;
 }
@@ -88,6 +119,9 @@ static int allocate_queue(int fd, struct queue *q, unsigned int requested,
                           unsigned int sizeimage)
 {
     unsigned int limit = q->type == OUTPUT ? MAX_INPUT_BYTES : MAX_CAPTURE_BYTES;
+    /* iris_dec_bitstream_buffer_size uses the full 4K allocation for VP9. */
+    if (q->type == OUTPUT && q->codec == V4L2_PIX_FMT_VP9)
+        limit = 4096U * 2304U * 3U / 2U;
     if (!sizeimage || sizeimage > limit) { errno=EOVERFLOW; return -1; }
     struct v4l2_requestbuffers request = {.type=q->type, .memory=V4L2_MEMORY_MMAP,
                                          .count=requested};
@@ -115,12 +149,12 @@ static int allocate_queue(int fd, struct queue *q, unsigned int requested,
     return 0;
 }
 
-static int enqueue(int fd, struct queue *q, unsigned int index, size_t used)
+static int enqueue(int fd, struct queue *q, unsigned int index, size_t used, unsigned int sequence)
 {
     if (index>=q->count || used>q->buffers[index].length) { errno=EOVERFLOW; return -1; }
     struct v4l2_plane plane = {.bytesused=used,.length=q->buffers[index].length};
     struct v4l2_buffer b = {.type=q->type,.memory=V4L2_MEMORY_MMAP,.index=index,
-                           .length=1,.m.planes=&plane,.timestamp={.tv_sec=12,.tv_usec=345000}};
+                           .length=1,.m.planes=&plane,.timestamp={.tv_sec=12,.tv_usec=345000+sequence*1000}};
     return call_ioctl(fd,VIDIOC_QBUF,&b);
 }
 
@@ -144,25 +178,38 @@ static bool stop(int fd, struct queue *q)
     return pass;
 }
 
-static int decode(const char *device, const char *fixture)
+static int decode(const char *device, const char *fixture, uint32_t codec, bool desktop, unsigned int frames, bool clip)
 {
     int fd=-1, input=-1, error=0;
     bool verified=false, cleaned=false, source_change=false, stop_sent=false;
-    struct queue output={.type=OUTPUT}, capture={.type=CAPTURE};
-    unsigned int stride=0, top=0, left=0;
-    uint8_t compressed[16384];
+    struct queue output={.type=OUTPUT,.codec=codec}, capture={.type=CAPTURE};
+    unsigned int stride=0, top=0, left=0, submitted=1, received=0;
+    uint8_t compressed[65536];
+    struct mapped units[16];
     size_t compressed_bytes=0;
     struct stat st;
     double deadline=now()+20;
-    /* The Python owner/session/DT/hash guard must execute first. */
-    if (geteuid()!=0 || !getenv("ONEPLUS13_GUARDED_VIDEO_TEST") ||
-        strcmp(getenv("ONEPLUS13_GUARDED_VIDEO_TEST"),"1")) return 2;
+    /* Separate the legacy root probe from normal, unprivileged desktop V4L2. */
+    if (desktop) {
+        if (!getuid() || !geteuid() || access("/run/oneplus13/ram-session",F_OK) ||
+            !getenv("ONEPLUS13_DESKTOP_IRIS") || strcmp(getenv("ONEPLUS13_DESKTOP_IRIS"),"1"))
+            return 2;
+    } else if (geteuid()!=0 || !getenv("ONEPLUS13_GUARDED_VIDEO_TEST") ||
+               strcmp(getenv("ONEPLUS13_GUARDED_VIDEO_TEST"),"1")) return 2;
     stage="fixture";
     input=open(fixture,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
-    if (input<0 || fstat(input,&st) || !S_ISREG(st.st_mode) || st.st_size!=905) goto fail;
+    if (input<0 || fstat(input,&st) || !S_ISREG(st.st_mode) ||
+        st.st_size<16 || st.st_size>(off_t)sizeof(compressed) ||
+        (!clip && (st.st_size>16384 || (codec==V4L2_PIX_FMT_H264 && st.st_size!=905)))) goto fail;
     ssize_t n=read(input,compressed,sizeof(compressed));
     if (n!=st.st_size) goto fail;
-    compressed_bytes=(size_t)n;
+    if (clip) {
+        if (frames!=16 || !split_clip(compressed,(size_t)n,units)) { errno=EINVAL; goto fail; }
+        compressed_bytes=units[0].length;
+    } else {
+        compressed_bytes=(size_t)n;
+        units[0]=(struct mapped){compressed,compressed_bytes};
+    }
     if (close(input)) { input=-1; goto fail; }
     input=-1;
     stage="device-stat";
@@ -184,16 +231,16 @@ static int decode(const char *device, const char *fixture)
     stage="output-format";
     struct v4l2_format format={.type=OUTPUT};
     format.fmt.pix_mp.width=WIDTH; format.fmt.pix_mp.height=HEIGHT;
-    format.fmt.pix_mp.pixelformat=V4L2_PIX_FMT_H264;
+    format.fmt.pix_mp.pixelformat=codec;
     format.fmt.pix_mp.field=V4L2_FIELD_NONE; format.fmt.pix_mp.num_planes=1;
     format.fmt.pix_mp.plane_fmt[0].sizeimage=1024*1024;
-    if (call_ioctl(fd,VIDIOC_S_FMT,&format) || format.fmt.pix_mp.pixelformat!=V4L2_PIX_FMT_H264 ||
+    if (call_ioctl(fd,VIDIOC_S_FMT,&format) || format.fmt.pix_mp.pixelformat!=codec ||
         format.fmt.pix_mp.num_planes!=1) goto fail;
     stage="output-buffers";
     if (allocate_queue(fd,&output,4,format.fmt.pix_mp.plane_fmt[0].sizeimage) ||
         output.buffers[0].length<compressed_bytes) goto fail;
-    memcpy(output.buffers[0].data,compressed,compressed_bytes);
-    if (enqueue(fd,&output,0,compressed_bytes) || start(fd,&output)) goto fail;
+    memcpy(output.buffers[0].data,units[0].data,compressed_bytes);
+    if (enqueue(fd,&output,0,compressed_bytes,0) || start(fd,&output)) goto fail;
     while (now()<deadline && !verified) {
         struct pollfd p={.fd=fd,.events=POLLIN|POLLPRI|POLLOUT};
         stage="poll-frame";
@@ -224,10 +271,10 @@ static int decode(const char *device, const char *fixture)
             left=selection.r.left; top=selection.r.top;
             stage="capture-buffers";
             if (allocate_queue(fd,&capture,16,format.fmt.pix_mp.plane_fmt[0].sizeimage)) goto fail;
-            for (unsigned int i=0; i<capture.count; i++) if (enqueue(fd,&capture,i,0)) goto fail;
+            for (unsigned int i=0; i<capture.count; i++) if (enqueue(fd,&capture,i,0,0)) goto fail;
             if (start(fd,&capture)) goto fail;
         }
-        if (capture.streaming && !stop_sent) {
+        if (capture.streaming && submitted==frames && !stop_sent) {
             stage="decoder-drain";
             struct v4l2_decoder_cmd command={.cmd=V4L2_DEC_CMD_STOP};
             if (call_ioctl(fd,VIDIOC_DECODER_CMD,&command)) goto fail;
@@ -235,20 +282,38 @@ static int decode(const char *device, const char *fixture)
         }
         struct v4l2_plane plane={0};
         struct v4l2_buffer b={.type=OUTPUT,.memory=V4L2_MEMORY_MMAP,.length=1,.m.planes=&plane};
-        if (call_ioctl(fd,VIDIOC_DQBUF,&b) && errno!=EAGAIN) goto fail;
+        if (!call_ioctl(fd,VIDIOC_DQBUF,&b)) {
+            if (b.index>=output.count || b.flags&V4L2_BUF_FLAG_ERROR) goto fail;
+            /* Only reuse an input buffer after the driver has returned it. */
+            if (submitted<frames) {
+                if (clip) {
+                    compressed_bytes=units[submitted].length;
+                    if (compressed_bytes>output.buffers[b.index].length) { errno=EOVERFLOW; goto fail; }
+                    memcpy(output.buffers[b.index].data,units[submitted].data,compressed_bytes);
+                }
+                if (enqueue(fd,&output,b.index,compressed_bytes,submitted)) goto fail;
+                submitted++;
+            }
+        } else if (errno!=EAGAIN) goto fail;
         if (capture.streaming) {
             memset(&plane,0,sizeof(plane)); memset(&b,0,sizeof(b));
             b.type=CAPTURE; b.memory=V4L2_MEMORY_MMAP; b.length=1; b.m.planes=&plane;
             stage="capture-frame";
             if (!call_ioctl(fd,VIDIOC_DQBUF,&b)) {
                 if (b.index>=capture.count || b.flags&V4L2_BUF_FLAG_ERROR ||
-                    b.timestamp.tv_sec!=12 || b.timestamp.tv_usec!=345000 ||
+                    b.timestamp.tv_sec!=12 || b.timestamp.tv_usec!=345000+received*1000 ||
                     plane.bytesused>capture.buffers[b.index].length ||
                     plane.data_offset>plane.bytesused) goto fail;
-                if (plane.bytesused) verified=verify_luma(
+                if (!plane.bytesused || !verify_luma(
                     (uint8_t *)capture.buffers[b.index].data+plane.data_offset,
-                    plane.bytesused-plane.data_offset,stride,top,left);
-                if (!verified) { errno=EBADMSG; goto fail; }
+                    plane.bytesused-plane.data_offset,stride,top,left,clip ? received : 0)) {
+                    errno=EBADMSG;
+                    goto fail;
+                }
+                received++;
+                verified=received==frames;
+                if (!verified && ((b.flags&V4L2_BUF_FLAG_LAST) ||
+                                  enqueue(fd,&capture,b.index,0,0))) goto fail;
             } else if (errno!=EAGAIN) goto fail;
         }
         usleep(5000);
@@ -266,6 +331,7 @@ cleanup:
         cleaned=capture_stop && output_stop && close_result==0;
     }
     if (input>=0) close(input);
+    if (frames>1) printf("IRIS_SEQUENCE %u/%u verified\n",received,frames);
     printf("IRIS_FRAME_RESULT {\"frame_verified\":%s,\"streams_stopped\":%s,"
            "\"software_fallback\":false,\"frame_width\":320,\"frame_height\":240} \n",
            verified ? "true":"false",cleaned ? "true":"false");
@@ -275,7 +341,17 @@ cleanup:
 int main(int argc, char **argv)
 {
     if (argc==2 && !strcmp(argv[1],"--selftest")) return selftest();
-    if (argc==4 && !strcmp(argv[1],"--decode")) return decode(argv[2],argv[3]);
+    if (argc==4 && !strcmp(argv[1],"--decode")) return decode(argv[2],argv[3],V4L2_PIX_FMT_H264,false,1,false);
+    bool clip=argc==5 && !strcmp(argv[1],"--desktop-clip");
+    if (argc==5 && (clip || !strcmp(argv[1],"--desktop") || !strcmp(argv[1],"--desktop-series"))) {
+        uint32_t codec;
+        if (!strcmp(argv[2],"h264")) codec=V4L2_PIX_FMT_H264;
+        else if (!strcmp(argv[2],"hevc")) codec=V4L2_PIX_FMT_HEVC;
+        else if (!strcmp(argv[2],"vp9")) codec=V4L2_PIX_FMT_VP9;
+        else if (!strcmp(argv[2],"av1")) codec=v4l2_fourcc('A','V','0','1');
+        else return 2;
+        return decode(argv[3],argv[4],codec,true,clip || !strcmp(argv[1],"--desktop-series") ? 16 : 1,clip);
+    }
     fputs("Use --selftest, or guarded --decode /dev/videoN generated-frame.h264\n",stderr);
     return 2;
 }

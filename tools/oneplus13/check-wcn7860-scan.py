@@ -73,7 +73,7 @@ struct ath12k {
  int data_lock;
  struct {int tx_empty_waitq, num_tx_pending;} dp;
  struct {struct ath12k_wmi_scan_req_arg *range_req;
- u32 range_next, range_split_freq; bool range_tx_paused; int range_trace_count;
+ u32 range_next, range_split_freq; bool range_tx_paused,range_home,range_away; int range_trace_count;
  int state,completed,vdev_clean_wk; bool is_roc,roc_notify,finish_queued;
  struct {bool is_up;} *arvif;} scan;
 };
@@ -94,6 +94,8 @@ static void ieee80211_stop_queues(struct ieee80211_hw *h) {(void)h;stopped=1;pau
 static void ieee80211_wake_queues(struct ieee80211_hw *h) {(void)h;stopped=0;wakes++;}
 static void synchronize_net(void) {}
 static void msleep(u32 n) {assert(n==7); waits++;}
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,y) ((x)=(y))
 #define atomic_read(p) (*(p))
 #define atomic_inc_return(p) (++(*(p)))
 #define ath12k_info(...) ((void)0)
@@ -144,7 +146,16 @@ int main(void) {
    assert(ar.scan.range_next==before);alloc_fail=0;
    assert(!ath12k_mac_scan_range_start(&ar));
    assert(ar.scan.range_next-before==(associated?1:counts[batch]));batch++;
+#ifdef TEST_HOME_EVENT
+   assert(!ar.scan.range_home&&!ar.scan.range_away);
+   int old_waits=waits;
+   bool home=associated && batch%2==0;
+   ar.scan.range_home=home;
+#endif
    ath12k_mac_scan_range_tx_resume(&ar);
+#ifdef TEST_HOME_EVENT
+   assert(waits==old_waits+(associated&&!home));
+#endif
   }
   assert(observed_n==8&&!memcmp(observed,freqs,sizeof(freqs)));
   assert(!memcmp(req->chan_list,freqs,sizeof(freqs)));
@@ -158,8 +169,14 @@ int main(void) {
  ar.scan.range_req=req;ar.scan.range_split_freq=5490;vif.is_up=true;
  stopped=1;assert(ath12k_mac_scan_range_start(&ar)==-EBUSY);
  assert(!ar.scan.range_tx_paused);stopped=0;ar.scan.range_next=0;
+#ifdef TEST_NO_EXCURSION
+ int before_timeout=waits, before_starts=starts;
+#endif
  ar.dp.num_tx_pending=1;assert(ath12k_mac_scan_range_start(&ar)==-ETIMEDOUT);
  assert(!ar.scan.range_tx_paused&&!stopped);ar.dp.num_tx_pending=0;ar.scan.range_next=0;
+#ifdef TEST_NO_EXCURSION
+ assert(waits==before_timeout && starts==before_starts);
+#endif
  start_rc=-EIO;assert(ath12k_mac_scan_range_start(&ar)==-EIO);
  assert(!ar.scan.range_tx_paused&&!stopped);
  ath12k_mac_scan_range_free(&ar);assert(pauses==wakes&&waits>0);
@@ -191,6 +208,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix='ath12k-scan-check-') as tmp:
         path=Path(tmp); unit=path/'check.c'
         actual=SHIM+'\n'+'\n'.join(function(source,n) for n in names)+'\n'+MAIN
+        if 'READ_ONCE(ar->scan.range_home)' in source:
+            actual='#define TEST_HOME_EVENT\n'+actual
+        if 'ar->scan.range_tx_paused = false;' in function(source,'ath12k_mac_scan_range_tx_pause'):
+            actual='#define TEST_NO_EXCURSION\n'+actual
         unit.write_text(actual)
         for label,flags in [('release',['-O2']),('sanitized',['-O1','-g','-fsanitize=address,undefined','-fno-omit-frame-pointer'])]:
             binary=path/label

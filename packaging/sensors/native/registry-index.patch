@@ -1,0 +1,132 @@
+--- a/hexagonrpcd/rpcd_builder.c
++++ b/hexagonrpcd/rpcd_builder.c
+@@ -30,6 +30,7 @@
+ #define DSP_LIBS		"/dsp/"
+ #define SENSORS_CONFIG		"/sensors/config/"
+ #define SENSORS_REGISTRY	"/sensors/registry/"
++#define SNS_REG_INDEX		"/sensors/parsed_file_list.csv"
+ #define SNS_REG_VERSION		"/sensors/sns_reg_version"
+ #define SNS_REG_CONFIG		"/sensors/sns_reg.conf"
+ #define ODM_SENSORS_CONFIG	"/sensors/odm-config/"
+@@ -113,7 +114,7 @@
+  */
+ struct hexagonfs_dirent *construct_root_dir(const char *prefix, const char *dsp)
+ {
+-	char *acdbdata, *dsp_libs, *sns_cfg, *sns_reg, *sns_reg_version,
++	char *acdbdata, *dsp_libs, *sns_cfg, *sns_reg, *sns_reg_version, *sns_reg_index,
+ 	     *sns_reg_config, *odm_sns_cfg, *socinfo;
+ 	size_t n_prefix;
+ 	struct hexagonfs_dirent *persist_dir, *vendor_dir;
+@@ -123,6 +124,7 @@
+ 	acdbdata = malloc(n_prefix + strlen(ACDBDATA) + 1);
+ 	sns_cfg = malloc(n_prefix + strlen(SENSORS_CONFIG) + 1);
+ 	sns_reg = malloc(n_prefix + strlen(SENSORS_REGISTRY) + 1);
++	sns_reg_index = malloc(n_prefix + strlen(SNS_REG_INDEX) + 1);
+ 	sns_reg_version = malloc(n_prefix + strlen(SNS_REG_VERSION) + 1);
+ 	sns_reg_config = malloc(n_prefix + strlen(SNS_REG_CONFIG) + 1);
+ 	odm_sns_cfg = malloc(n_prefix + strlen(ODM_SENSORS_CONFIG) + 1);
+@@ -143,6 +145,11 @@
+ 	if (sns_reg != NULL) {
+ 		strcpy(sns_reg, prefix);
+ 		strcat(sns_reg, SENSORS_REGISTRY);
++	}
++
++	if (sns_reg_index != NULL) {
++		strcpy(sns_reg_index, prefix);
++		strcat(sns_reg_index, SNS_REG_INDEX);
+ 	}
+ 
+ 	if (sns_reg_version != NULL) {
+@@ -177,8 +184,9 @@
+ 	 */
+ 	persist_dir = hfs_mkdir("persist", 1,
+ 				hfs_mkdir("sensors", 1,
+-					hfs_mkdir("registry", 2,
++					hfs_mkdir("registry", 3,
+ 						hfs_map("registry", sns_reg),
++						hfs_map("parsed_file_list.csv", sns_reg_index),
+ 						hfs_map("sns_reg_version", sns_reg_version)
+ 					)
+ 				)
+--- a/hexagonrpcd/apps_std.c
++++ b/hexagonrpcd/apps_std.c
+@@ -182,14 +182,13 @@
+ 	char rw_mode;
+ 	int dirfd, fd;
+ 
+-	// The name and environment variable must also be NULL-terminated
+-	if (((const char *) inbufs[1].p)[inbufs[1].s - 1] != 0
+-	 || ((const char *) inbufs[3].p)[inbufs[3].s - 1] != 0
+-	 || ((const char *) inbufs[4].p)[inbufs[4].s - 1] != 0)
++	if (!apps_std_is_c_string(&inbufs[1]) ||
++	    !apps_std_is_c_string(&inbufs[3]) ||
++	    !apps_std_is_c_string(&inbufs[4]))
+ 		return AEE_EBADPARM;
+ 
+ 	rw_mode = ((const char *) inbufs[4].p)[0];
+-	if (rw_mode == 'w' || rw_mode == 'a') {
++	if (rw_mode != 'r' || strpbrk(inbufs[4].p, "wa+")) {
+ 		fprintf(stderr, "Tried to open %s for writing\n",
+ 				(const char *) inbufs[3].p);
+ 		return AEE_EUNSUPPORTED;
+@@ -211,7 +210,7 @@
+ 	if (fd < 0) {
+ 		fprintf(stderr, "Could not open %s: %s\n",
+ 				(const char *) inbufs[3].p,
+-				strerror(errno));
++				strerror(-fd));
+ 		return AEE_EFAILED;
+ 	}
+ 
+--- a/hexagonrpcd/rpcd.c
++++ b/hexagonrpcd/rpcd.c
+@@ -404,6 +404,9 @@
+ 		goto err_free_pids;
+ 	}
+ 
++#ifdef HEXAGONRPC_VERBOSE
++	setvbuf(stdout, NULL, _IOLBF, 0);
++#endif
+ 	printf("Starting %s (%s) on %s\n", argv[0], attach_sns? "INIT_ATTACH_SNS": "INIT_ATTACH", fastrpc_node);
+ 
+ 	fd = open(fastrpc_node, O_RDWR);
+--- a/tests/test_registry_version_contract.c
++++ b/tests/test_registry_version_contract.c
+@@ -43,5 +43,17 @@
+ 	fd = hexagonfs_openat(fds, rootfd, rootfd,
+ 			      "/mnt/vendor/persist/sensors/registry/registry/../sns_reg_version");
+ 	printf("sns_reg_version_open=%d\n", fd);
+-	return fd < 0;
++	if (fd < 0)
++		return 9;
++	n = snprintf(version, sizeof(version), "%s/parsed_file_list.csv", sensors);
++	if (n < 0 || (size_t)n >= sizeof(version))
++		return 10;
++	hostfd = open(version, O_WRONLY | O_CREAT | O_TRUNC, 0600);
++	if (hostfd < 0 || close(hostfd))
++		return 11;
++	if (hexagonfs_openat(fds, rootfd, rootfd,
++			    "/persist/sensors/registry/parsed_file_list.csv") < 0)
++		return 12;
++	return hexagonfs_openat(fds, rootfd, rootfd,
++				"/mnt/vendor/persist/sensors/registry/serial") >= 0;
+ }
+--- a/tests/test_apps_std_fd.c
++++ b/tests/test_apps_std_fd.c
+@@ -237,6 +237,16 @@
+ 	uint32_t result;
+ 	int dispatch_ret;
+ 
++	const char *modes[] = { "w", "a", "r+", "rb+", "r+b", "" };
++	for (size_t i = 0; i < sizeof(modes) / sizeof(*modes); i++) {
++		result = invoke(APPS_STD_FOPEN_WITH_ENV_SC, 19, "ADSP_LIBRARY_PATH",
++				"present.so", modes[i], strlen("present.so") + 1,
++				&dispatch_ret, &returned);
++		if (dispatch_ret || result != AEE_EUNSUPPORTED)
++			fail("fopen_with_env accepted a non-read mode");
++		iobuf_free(1, returned);
++	}
++
+ 	result = invoke(APPS_STD_FOPEN_WITH_ENV_SC, 19, "ADSP_LIBRARY_PATH",
+ 			"absent.so", "r", strlen("absent.so") + 1,
+ 			&dispatch_ret, &returned);

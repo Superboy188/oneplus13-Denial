@@ -157,7 +157,7 @@ int dpu_aa569_spr_load(struct dpu_kms *kms)
 	if (!aa569_spr_machine() ||
 	    !of_device_is_compatible(dev->of_node, "qcom,sm8750-dpu") ||
 	    !dev->parent || !dev->parent->of_node ||
-	    !of_property_read_bool(dev->parent->of_node, "resets"))
+	    !of_property_present(dev->parent->of_node, "resets"))
 		return dev_err_probe(dev, -EINVAL, "AA569 SPR requires reset OnePlus13 SM8750\n");
 	ret = aa569_spr_layout(kms);
 	if (ret)
