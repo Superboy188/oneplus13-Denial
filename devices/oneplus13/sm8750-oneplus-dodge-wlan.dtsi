@@ -120,7 +120,8 @@
 	status = "okay";
 };
 &pcieport0 {
-	wake-gpios = <&tlmm 104 GPIO_ACTIVE_HIGH>;
+	/* WAKE# is active low; PCI OF selects IRQ_TYPE_LEVEL_LOW. */
+	wake-gpios = <&tlmm 104 GPIO_ACTIVE_LOW>;
 	reset-gpios = <&tlmm 102 GPIO_ACTIVE_LOW>;
 	wifi@0 {
 		compatible = "pci17cb,110e";

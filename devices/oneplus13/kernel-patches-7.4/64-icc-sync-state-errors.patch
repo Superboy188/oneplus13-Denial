@@ -1,0 +1,30 @@
+interconnect: Report failed initial bandwidth synchronization
+
+The sync_state callback has no error return. Report a failed provider
+submission with its node and error, and continue synchronizing remaining
+nodes. Cleared software initialization votes describe the desired state,
+not proof that firmware accepted it. Do not invent retries or change
+normal runtime bandwidth policy.
+
+--- a/drivers/interconnect/core.c
++++ b/drivers/interconnect/core.c
+@@ -1274,6 +1274,7 @@
+ 	struct icc_provider *p;
+ 	struct icc_node *n;
+ 	static int count;
++	int ret;
+ 
+ 	count++;
+ 
+@@ -1290,7 +1291,10 @@
+ 				n->init_avg = 0;
+ 				n->init_peak = 0;
+ 				aggregate_requests(n);
+-				p->set(n, n);
++				ret = p->set(n, n);
++				if (ret)
++					dev_err(p->dev, "failed to sync %s (%u): %d\n",
++						n->name, n->id, ret);
+ 			}
+ 		}
+ 	}

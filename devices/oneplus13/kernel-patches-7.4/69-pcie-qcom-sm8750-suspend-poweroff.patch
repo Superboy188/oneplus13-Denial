@@ -1,0 +1,62 @@
+PCI: qcom: Stop the SM8750 link before powering off the RC domain
+
+SM8750 attaches the RC and QMP PHY to switchable GCC power domains.
+Keeping the negotiated OPP does not prevent genpd from powering them off
+in suspend_noirq. The SM8550 fallback configuration leaves the DWC link
+running when downstream devices cannot enter D3cold.
+
+Select the existing DWC suspend_poweroff sequence through SM8750 match
+data. Send PME_Turn_Off and stop/deinitialize the host before releasing
+the OPP and allowing genpd to power off the domain. Resume uses the normal
+host initialization and link training path. Other SoCs retain their
+existing behavior, including firmware-managed controllers.
+
+The existing broken_l1ss_resume declaration already warns clients that
+endpoint context cannot be assumed to survive suspend. This policy does
+not promise live-link WoWLAN and may add resume latency.
+
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -298,11 +298,13 @@
+   * @override_no_snoop: Override NO_SNOOP attribute in TLP to enable cache
+   * snooping
+   * @firmware_managed: Set if the Root Complex is firmware managed
++  * @suspend_poweroff: Stop the link before the RC power domain is turned off
+   */
+ struct qcom_pcie_cfg {
+ 	const struct qcom_pcie_ops *ops;
+ 	bool override_no_snoop;
+ 	bool firmware_managed;
++	bool suspend_poweroff;
+ 	bool no_l0s;
+ };
+ 
+@@ -1705,6 +1707,12 @@
+ 	.no_l0s = true,
+ };
+ 
++/* The RC and PHY GDSCs may power off during system suspend. */
++static const struct qcom_pcie_cfg cfg_sm8750 = {
++	.ops = &ops_1_9_0,
++	.suspend_poweroff = true,
++};
++
+ static const struct qcom_pcie_cfg cfg_2_1_0 = {
+ 	.ops = &ops_2_1_0,
+ };
+@@ -2398,6 +2406,7 @@
+ 		goto err_pm_runtime_put;
+ 
+ 	pp->ops = &qcom_pcie_dw_ops;
++	pp->suspend_poweroff = pcie_cfg->suspend_poweroff;
+ 
+ 	ret = qcom_pcie_parse_ports(pcie);
+ 	if (ret) {
+@@ -2650,6 +2659,7 @@
+ 	{ .compatible = "qcom,pcie-sm8450-pcie0", .data = &cfg_1_9_0 },
+ 	{ .compatible = "qcom,pcie-sm8450-pcie1", .data = &cfg_1_9_0 },
+ 	{ .compatible = "qcom,pcie-sm8550", .data = &cfg_1_9_0 },
++	{ .compatible = "qcom,pcie-sm8750", .data = &cfg_sm8750 },
+ 	{ .compatible = "qcom,pcie-x1e80100", .data = &cfg_sc8280xp },
+ 	{ }
+ };

@@ -1,0 +1,275 @@
+ASoC: wcd939x: distinguish DP from audio and gate reports on jack lifetime
+
+--- a/sound/soc/codecs/wcd939x.c
++++ b/sound/soc/codecs/wcd939x.c
+@@ -185,10 +185,11 @@
+ 	bool typec_analog_mux;
+ #if IS_ENABLED(CONFIG_TYPEC)
+ 	enum typec_orientation typec_orientation;
+-	unsigned long typec_mode;
++	bool typec_audio;
+ 	struct typec_switch *typec_switch;
+ #endif /* CONFIG_TYPEC */
+-	/* mbhc module */
++	/* Serialize mux reports with jack setup and component lifetime. */
++	struct mutex mbhc_lock;
+ 	struct wcd_mbhc *wcd_mbhc;
+ 	struct wcd_mbhc_config mbhc_cfg;
+ 	struct wcd_mbhc_intr intr_ids;
+@@ -2470,6 +2471,7 @@
+ {
+ 	struct wcd939x_priv *wcd939x = snd_soc_component_get_drvdata(component);
+ 	struct wcd_mbhc_intr *intr_ids = &wcd939x->intr_ids;
++	struct wcd_mbhc *mbhc;
+ 
+ 	intr_ids->mbhc_sw_intr = regmap_irq_get_virq(wcd939x->irq_chip,
+ 						     WCD939X_IRQ_MBHC_SW_DET);
+@@ -2486,9 +2488,12 @@
+ 	intr_ids->hph_right_ocp = regmap_irq_get_virq(wcd939x->irq_chip,
+ 						      WCD939X_IRQ_HPHR_OCP_INT);
+ 
+-	wcd939x->wcd_mbhc = wcd_mbhc_init(component, &mbhc_cb, intr_ids, wcd_mbhc_fields, true);
+-	if (IS_ERR(wcd939x->wcd_mbhc))
+-		return PTR_ERR(wcd939x->wcd_mbhc);
++	mbhc = wcd_mbhc_init(component, &mbhc_cb, intr_ids, wcd_mbhc_fields, true);
++	if (IS_ERR(mbhc))
++		return PTR_ERR(mbhc);
++
++	scoped_guard(mutex, &wcd939x->mbhc_lock)
++		wcd939x->wcd_mbhc = mbhc;
+ 
+ 	snd_soc_add_component_controls(component, impedance_detect_controls,
+ 				       ARRAY_SIZE(impedance_detect_controls));
+@@ -2500,9 +2505,15 @@
+ 
+ static void wcd939x_mbhc_deinit(struct snd_soc_component *component)
+ {
+-	struct wcd939x_priv *wcd939x = snd_soc_component_get_drvdata(component);
+-
+-	wcd_mbhc_deinit(wcd939x->wcd_mbhc);
++	struct wcd939x_priv *wcd = snd_soc_component_get_drvdata(component);
++
++	guard(mutex)(&wcd->mbhc_lock);
++	wcd->jack = NULL;
++	/* Detection work may still call into the codec while draining. */
++	if (wcd->wcd_mbhc) {
++		wcd_mbhc_deinit(wcd->wcd_mbhc);
++		wcd->wcd_mbhc = NULL;
++	}
+ }
+ 
+ /* END MBHC */
+@@ -3097,12 +3108,32 @@
+ 				  struct snd_soc_jack *jack, void *data)
+ {
+ 	struct wcd939x_priv *wcd = dev_get_drvdata(comp->dev);
+-
+-	if (jack)
+-		return wcd_mbhc_start(wcd->wcd_mbhc, &wcd->mbhc_cfg, jack);
+-
+-	wcd_mbhc_stop(wcd->wcd_mbhc);
+-
++	int ret;
++
++	guard(mutex)(&wcd->mbhc_lock);
++	if (!wcd->wcd_mbhc)
++		return jack ? -ENODEV : 0;
++
++	if (wcd->jack == jack)
++		return 0;
++
++	if (wcd->jack) {
++		wcd->jack = NULL;
++		wcd_mbhc_stop(wcd->wcd_mbhc);
++	}
++	if (!jack)
++		return 0;
++
++	ret = wcd_mbhc_start(wcd->wcd_mbhc, &wcd->mbhc_cfg, jack);
++	if (ret)
++		return ret;
++
++	wcd->jack = jack;
++#if IS_ENABLED(CONFIG_TYPEC)
++	/* The mux may have been connected before the card was bound. */
++	if (wcd->typec_audio)
++		return wcd_mbhc_typec_report_plug(wcd->wcd_mbhc);
++#endif
+ 	return 0;
+ }
+ 
+@@ -3135,22 +3166,23 @@
+ static int wcd939x_typec_mux_set(struct typec_mux_dev *mux,
+ 				 struct typec_mux_state *state)
+ {
+-	struct wcd939x_priv *wcd939x = typec_mux_get_drvdata(mux);
+-	unsigned int previous_mode = wcd939x->typec_mode;
+-
+-	if (!wcd939x->wcd_mbhc)
+-		return -EINVAL;
+-
+-	if (wcd939x->typec_mode != state->mode) {
+-		wcd939x->typec_mode = state->mode;
+-
+-		if (wcd939x->typec_mode == TYPEC_MODE_AUDIO)
+-			return wcd_mbhc_typec_report_plug(wcd939x->wcd_mbhc);
+-		else if (previous_mode == TYPEC_MODE_AUDIO)
+-			return wcd_mbhc_typec_report_unplug(wcd939x->wcd_mbhc);
+-	}
+-
+-	return 0;
++	struct wcd939x_priv *wcd = typec_mux_get_drvdata(mux);
++	/* Modal values are relative to the SVID. DP pin D aliases AUDIO. */
++	bool audio = !state->alt && state->mode == TYPEC_MODE_AUDIO;
++
++	guard(mutex)(&wcd->mbhc_lock);
++	if (audio == wcd->typec_audio)
++		return 0;
++
++	wcd->typec_audio = audio;
++	/* A capture-only card may never install a headset jack. */
++	if (!wcd->wcd_mbhc || !wcd->jack)
++		return 0;
++
++	if (audio)
++		return wcd_mbhc_typec_report_plug(wcd->wcd_mbhc);
++
++	return wcd_mbhc_typec_report_unplug(wcd->wcd_mbhc);
+ }
+ #endif /* CONFIG_TYPEC */
+ 
+@@ -3546,6 +3578,7 @@
+ 
+ 	dev_set_drvdata(dev, wcd939x);
+ 	mutex_init(&wcd939x->micb_lock);
++	mutex_init(&wcd939x->mbhc_lock);
+ 	wcd939x->common.dev = dev;
+ 	wcd939x->common.max_bias = 4;
+ 
+--- a/sound/soc/codecs/wcd-mbhc-v2.c
++++ b/sound/soc/codecs/wcd-mbhc-v2.c
+@@ -62,6 +62,7 @@
+ 	u32 hph_status; /* track headhpone status */
+ 	u8 current_plug;
+ 	unsigned int swap_thr;
++	bool started;
+ 	bool is_btn_press;
+ 	bool in_swch_irq_handler;
+ 	bool hs_detect_work_stop;
+@@ -585,7 +586,7 @@
+ {
+ 	struct wcd_mbhc *mbhc = data;
+ 
+-	if (!mbhc->cfg->typec_analog_mux)
++	if (smp_load_acquire(&mbhc->started) && !mbhc->cfg->typec_analog_mux)
+ 		schedule_work(&mbhc->mbhc_plug_detect_work);
+ 
+ 	return IRQ_HANDLED;
+@@ -593,8 +594,8 @@
+ 
+ int wcd_mbhc_typec_report_unplug(struct wcd_mbhc *mbhc)
+ {
+-
+-	if (!mbhc || !mbhc->cfg->typec_analog_mux)
++	if (IS_ERR_OR_NULL(mbhc) || !smp_load_acquire(&mbhc->started) ||
++	    !mbhc->cfg || !mbhc->jack || !mbhc->cfg->typec_analog_mux)
+ 		return -EINVAL;
+ 
+ 	if (mbhc->mbhc_cb->clk_setup)
+@@ -611,7 +612,8 @@
+ 
+ int wcd_mbhc_typec_report_plug(struct wcd_mbhc *mbhc)
+ {
+-	if (!mbhc || !mbhc->cfg->typec_analog_mux)
++	if (IS_ERR_OR_NULL(mbhc) || !smp_load_acquire(&mbhc->started) ||
++	    !mbhc->cfg || !mbhc->jack || !mbhc->cfg->typec_analog_mux)
+ 		return -EINVAL;
+ 
+ 	if (mbhc->mbhc_cb->clk_setup)
+@@ -672,6 +674,9 @@
+ 	struct wcd_mbhc *mbhc = data;
+ 	int mask;
+ 	unsigned long msec_val;
++
++	if (!smp_load_acquire(&mbhc->started))
++		return IRQ_HANDLED;
+ 
+ 	mutex_lock(&mbhc->lock);
+ 	wcd_cancel_btn_work(mbhc);
+@@ -703,6 +708,9 @@
+ {
+ 	struct wcd_mbhc *mbhc = data;
+ 	int ret;
++
++	if (!smp_load_acquire(&mbhc->started))
++		return IRQ_HANDLED;
+ 
+ 	mutex_lock(&mbhc->lock);
+ 	if (mbhc->is_btn_press)
+@@ -823,6 +831,8 @@
+ 
+ 	wcd_program_btn_threshold(mbhc, false);
+ 
++	/* IRQs are registered before the machine driver supplies a jack. */
++	smp_store_release(&mbhc->started, true);
+ 	mutex_unlock(&mbhc->lock);
+ 
+ 	pm_runtime_put_autosuspend(component->dev);
+@@ -1327,6 +1337,9 @@
+ 	unsigned long timeout;
+ 	int adc_threshold, output_mv, retry = 0;
+ 
++	if (!smp_load_acquire(&mbhc->started))
++		return IRQ_HANDLED;
++
+ 	mutex_lock(&mbhc->lock);
+ 	timeout = jiffies + msecs_to_jiffies(WCD_FAKE_REMOVAL_MIN_PERIOD_MS);
+ 	adc_threshold = wcd_mbhc_adc_get_hs_thres(mbhc);
+@@ -1369,6 +1382,9 @@
+ 	struct wcd_mbhc *mbhc = data;
+ 	u8 clamp_state;
+ 	u8 clamp_retry = WCD_MBHC_FAKE_INS_RETRY;
++
++	if (!smp_load_acquire(&mbhc->started))
++		return IRQ_HANDLED;
+ 
+ 	/*
+ 	 * ADC COMPLETE and ELEC_REM interrupts are both enabled for HEADPHONE,
+@@ -1443,8 +1459,25 @@
+ }
+ EXPORT_SYMBOL(wcd_mbhc_start);
+ 
++static void wcd_mbhc_drain_work(struct wcd_mbhc *mbhc)
++{
++	/* The detector takes mbhc->lock and can queue correction work. */
++	cancel_work_sync(&mbhc->mbhc_plug_detect_work);
++	mutex_lock(&mbhc->lock);
++	wcd_cancel_hs_detect_plug(mbhc, &mbhc->correct_plug_swch);
++	mutex_unlock(&mbhc->lock);
++	wcd_cancel_btn_work(mbhc);
++}
++
+ void wcd_mbhc_stop(struct wcd_mbhc *mbhc)
+ {
++	smp_store_release(&mbhc->started, false);
++	synchronize_irq(mbhc->intr_ids->mbhc_sw_intr);
++	synchronize_irq(mbhc->intr_ids->mbhc_btn_press_intr);
++	synchronize_irq(mbhc->intr_ids->mbhc_btn_release_intr);
++	synchronize_irq(mbhc->intr_ids->mbhc_hs_ins_intr);
++	synchronize_irq(mbhc->intr_ids->mbhc_hs_rem_intr);
++	wcd_mbhc_drain_work(mbhc);
+ 	mbhc->current_plug = MBHC_PLUG_TYPE_NONE;
+ 	mbhc->hph_status = 0;
+ 	disable_irq_nosync(mbhc->intr_ids->hph_left_ocp);
+@@ -1618,10 +1651,7 @@
+ 	free_irq(mbhc->intr_ids->mbhc_btn_press_intr, mbhc);
+ 	free_irq(mbhc->intr_ids->mbhc_sw_intr, mbhc);
+ 
+-	mutex_lock(&mbhc->lock);
+-	wcd_cancel_hs_detect_plug(mbhc,	&mbhc->correct_plug_swch);
+-	cancel_work_sync(&mbhc->mbhc_plug_detect_work);
+-	mutex_unlock(&mbhc->lock);
++	wcd_mbhc_drain_work(mbhc);
+ 
+ 	kfree(mbhc);
+ }

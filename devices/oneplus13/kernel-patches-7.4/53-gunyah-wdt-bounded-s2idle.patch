@@ -1,0 +1,68 @@
+watchdog: gunyah: Allow a one-shot watchdog test across short s2idle
+
+An already armed watchdog normally stops before late and noirq callbacks.
+Provide a root-only PM debug option for a bounded RTC test. The caller must
+arm the timer, arrange an earlier wake and clear any unconsumed request on
+abort. Normal suspend and hibernation keep their original behaviour.
+
+--- a/drivers/watchdog/gunyah_wdt.c
++++ b/drivers/watchdog/gunyah_wdt.c
+@@ -9,6 +9,7 @@
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
++#include <linux/suspend.h>
+ #include <linux/watchdog.h>
+ 
+ #define GUNYAH_WDT_SMCCC_CALL_VAL(func_id) \
+@@ -242,10 +243,35 @@
+ 	gunyah_wdt_stop(wdd);
+ }
+ 
++#ifdef CONFIG_PM_SLEEP_DEBUG
++/* Consume the request once. Never start a watchdog on behalf of a test. */
++static bool keep_s2idle_once;
++module_param(keep_s2idle_once, bool, 0600);
++MODULE_PARM_DESC(keep_s2idle_once,
++		 "Keep an active watchdog running across one bounded suspend-to-idle test");
++static bool kept_running;
++#endif
++
+ static int gunyah_wdt_suspend(struct device *dev)
+ {
+ 	struct watchdog_device *wdd = dev_get_drvdata(dev);
+ 
++#ifdef CONFIG_PM_SLEEP_DEBUG
++	if (xchg(&keep_s2idle_once, false) && pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
++		int ret;
++
++		if (!watchdog_active(wdd))
++			return -EBUSY;
++
++		ret = gunyah_wdt_ping(wdd);
++		if (!ret) {
++			kept_running = true;
++			pm_pr_dbg("%s: watchdog running for s2idle, timeout %u s\n",
++				  dev_name(dev), wdd->timeout);
++		}
++		return ret;
++	}
++#endif
+ 	if (watchdog_active(wdd))
+ 		return gunyah_wdt_stop(wdd);
+ 
+@@ -256,6 +282,14 @@
+ {
+ 	struct watchdog_device *wdd = dev_get_drvdata(dev);
+ 
++#ifdef CONFIG_PM_SLEEP_DEBUG
++	if (kept_running) {
++		kept_running = false;
++		pm_pr_dbg("%s: watchdog time left %u s\n", dev_name(dev),
++			  gunyah_wdt_get_timeleft(wdd));
++		return gunyah_wdt_ping(wdd);
++	}
++#endif
+ 	if (watchdog_active(wdd))
+ 		return gunyah_wdt_enable(wdd);
+ 

@@ -1,0 +1,38 @@
+clk: qcom: gdsc: Propagate errors updating the collapse bit
+
+A failed write can be masked by a successful poll when another voter
+holds the domain on. The asynchronous disable path skips polling and
+would lose the error too.
+
+Check the write before either path. Undo the ICC vote and regulator
+reference in reverse order for a failed enable. A failed disable must
+keep both resources. Preserve the original error even if cleanup fails.
+
+---
+diff --git a/drivers/clk/qcom/gdsc.c b/drivers/clk/qcom/gdsc.c
+--- a/drivers/clk/qcom/gdsc.c
++++ b/drivers/clk/qcom/gdsc.c
+@@ -162,6 +162,8 @@
+ 	}
+ 
+ 	ret = gdsc_update_collapse_bit(sc, status == GDSC_OFF);
++	if (ret)
++		goto err_drop_vote;
+ 
+ 	/* If disabling votable gdscs, don't poll on status */
+ 	if ((sc->flags & VOTABLE) && status == GDSC_OFF && !wait) {
+@@ -205,8 +207,13 @@
+ 
+ 	return ret;
+ 
++err_drop_vote:
++	if (status == GDSC_OFF)
++		return ret;
++
++	icc_set_bw(sc->icc_path, 0, 0);
+ err_disable_supply:
+-	if (status == GDSC_ON && sc->rsupply)
++	if (sc->rsupply)
+ 		regulator_disable(sc->rsupply);
+ 
+ 	return ret;

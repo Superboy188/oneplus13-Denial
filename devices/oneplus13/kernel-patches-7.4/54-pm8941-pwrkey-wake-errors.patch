@@ -1,0 +1,37 @@
+Input: pm8941-pwrkey - fail suspend if the requested wake IRQ cannot be armed
+
+A failing suspend callback does not get a matching resume. Drop the local
+short-press suspend flag as well. Propagate wake IRQ teardown failures.
+
+--- a/drivers/input/misc/pm8941-pwrkey.c
++++ b/drivers/input/misc/pm8941-pwrkey.c
+@@ -337,8 +337,18 @@
+ 		cancel_delayed_work_sync(&pwrkey->long_press_work);
+ 	}
+ 
+-	if (device_may_wakeup(dev))
+-		enable_irq_wake(pwrkey->irq);
++	if (device_may_wakeup(dev)) {
++		int ret = enable_irq_wake(pwrkey->irq);
++
++		if (ret) {
++			if (pwrkey->short_code) {
++				mutex_lock(&pwrkey->lock);
++				pwrkey->in_suspend = false;
++				mutex_unlock(&pwrkey->lock);
++			}
++			return ret;
++		}
++	}
+ 
+ 	return 0;
+ }
+@@ -355,7 +365,7 @@
+ 	}
+ 
+ 	if (device_may_wakeup(dev))
+-		disable_irq_wake(pwrkey->irq);
++		return disable_irq_wake(pwrkey->irq);
+ 
+ 	return 0;
+ }

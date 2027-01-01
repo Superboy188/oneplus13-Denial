@@ -1,0 +1,36 @@
+dmaengine: qcom: bam_dma: Propagate system sleep failures
+
+Do not unprepare a clock when force suspend failed and left the device live.
+On force resume failure, balance the local clock prepare and return the error
+instead of reporting a usable DMA controller after a failed clock enable.
+
+--- a/drivers/dma/qcom/bam_dma.c
++++ b/drivers/dma/qcom/bam_dma.c
+@@ -1458,7 +1458,11 @@
+ {
+ 	struct bam_device *bdev = dev_get_drvdata(dev);
++	int ret;
+ 
+-	pm_runtime_force_suspend(dev);
++	ret = pm_runtime_force_suspend(dev);
++	if (ret)
++		return ret;
++
+ 	clk_unprepare(bdev->bamclk);
+ 
+ 	return 0;
+@@ -1473,9 +1477,11 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	pm_runtime_force_resume(dev);
+-
+-	return 0;
++	ret = pm_runtime_force_resume(dev);
++	if (ret)
++		clk_unprepare(bdev->bamclk);
++
++	return ret;
+ }
+ 
+ static const struct dev_pm_ops bam_dma_pm_ops = {

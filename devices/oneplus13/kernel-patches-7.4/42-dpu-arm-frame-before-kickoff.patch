@@ -1,0 +1,67 @@
+drm/msm/dpu: Arm CRTC frame accounting before starting the encoder
+
+The frame worker can complete before the commit thread returns from
+kickoff. Register the frame after validation, before the first trigger,
+so that the worker can drop its bandwidth reference and its completion
+cannot be reset by the same commit. Cover both ordinary and clone mode.
+
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+@@ -1049,6 +1049,23 @@
+ 	return rc;
+ }
+ 
++/* Publish the frame before kickoff can raise the completion IRQ. The
++ * CRTC event worker may run independently of the commit thread.
++ */
++static void dpu_crtc_arm_frame(struct drm_crtc *crtc)
++{
++	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
++
++	reinit_completion(&dpu_crtc->frame_done_comp);
++	if (atomic_inc_return(&dpu_crtc->frame_pending) == 1) {
++		/* acquire bandwidth and other resources */
++		DRM_DEBUG_ATOMIC("crtc%d first commit\n", crtc->base.id);
++	} else {
++		dpu_core_perf_crtc_release_bw(crtc);
++		DRM_DEBUG_ATOMIC("crtc%d commit\n", crtc->base.id);
++	}
++}
++
+ static int dpu_crtc_kickoff_clone_mode(struct drm_crtc *crtc)
+ {
+ 	struct drm_encoder *encoder;
+@@ -1078,6 +1095,7 @@
+ 	 * Kickoff real time encoder last as it's the encoder that
+ 	 * will do the flush
+ 	 */
++	dpu_crtc_arm_frame(crtc);
+ 	dpu_encoder_kickoff(wb_encoder);
+ 	dpu_encoder_kickoff(rt_encoder);
+ 
+@@ -1135,6 +1153,7 @@
+ 			dpu_encoder_prepare_for_kickoff(encoder);
+ 
+ 		dpu_vbif_clear_errors(dpu_kms);
++		dpu_crtc_arm_frame(crtc);
+ 
+ 		drm_for_each_encoder_mask(encoder, crtc->dev,
+ 				crtc->state->encoder_mask) {
+@@ -1143,17 +1162,7 @@
+ 		}
+ 	}
+ 
+-	if (atomic_inc_return(&dpu_crtc->frame_pending) == 1) {
+-		/* acquire bandwidth and other resources */
+-		DRM_DEBUG_ATOMIC("crtc%d first commit\n", crtc->base.id);
+-	} else {
+-		dpu_core_perf_crtc_release_bw(crtc);
+-		DRM_DEBUG_ATOMIC("crtc%d commit\n", crtc->base.id);
+-	}
+-
+ 	dpu_crtc->play_count++;
+-
+-	reinit_completion(&dpu_crtc->frame_done_comp);
+ 
+ 	DPU_ATRACE_END("crtc_commit");
+ 	return;

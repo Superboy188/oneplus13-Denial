@@ -1,0 +1,25 @@
+PCI: qcom: Keep the negotiated OPP while the link remains active
+
+The ICC path keeps a nonzero memory vote for a live link. OPP release
+would instead clear both paths and the required performance state during
+s2idle. Retain the negotiated OPP for every live-link suspend. This is
+conservative: it retains more bandwidth than the legacy 1 kB/s floor.
+Only a stopped link may release the OPP; preserve the existing failure
+unwind in that case.
+
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -2543,7 +2543,12 @@
+ 	if (pcie->use_pm_opp) {
+ 		int err;
+ 
+-		if (!pcie->pci->suspended && pm_suspend_target_state == PM_SUSPEND_MEM)
++		/*
++		 * A live link still needs its memory path, including in s2idle.
++		 * OPP owns both paths and the voltage corner: releasing the OPP
++		 * would drop them all. Keep the negotiated OPP until link stop.
++		 */
++		if (!pcie->pci->suspended)
+ 			return 0;
+ 
+ 		ret = dev_pm_opp_set_opp(dev, NULL);

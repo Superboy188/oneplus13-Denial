@@ -1,0 +1,107 @@
+--- a/drivers/usb/dwc3/core.h
++++ b/drivers/usb/dwc3/core.h
+@@ -1002,10 +1002,12 @@
+  * struct dwc3_glue_ops - The ops indicate the notifications that
+  *				need to be passed on to glue layer
+  * @pre_set_role: Notify glue of role switch notifications
++ * @prepare_gadget_suspend: Called after gadget halt, before PHY power-off. May sleep.
+  * @pre_run_stop: Notify run stop enable/disable information to glue
+  */
+ struct dwc3_glue_ops {
+ 	void	(*pre_set_role)(struct dwc3 *dwc, enum usb_role role);
++	void	(*prepare_gadget_suspend)(struct dwc3 *dwc);
+ 	void	(*pre_run_stop)(struct dwc3 *dwc, bool is_on);
+ };
+ 
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -2540,9 +2540,22 @@
+ 	return ret;
+ }
+ 
++/* Restore the USB2 low-power handshake after the controller has halted. */
++void dwc3_suspend_usb2_phy(struct dwc3 *dwc)
++{
++	u32 reg;
++	int i;
++
++	for (i = 0; i < dwc->num_usb2_ports; i++) {
++		reg = dwc3_readl(dwc, DWC3_GUSB2PHYCFG(i));
++		reg |= DWC3_GUSB2PHYCFG_ENBLSLPM | DWC3_GUSB2PHYCFG_SUSPHY;
++		dwc3_writel(dwc, DWC3_GUSB2PHYCFG(i), reg);
++	}
++}
++EXPORT_SYMBOL_GPL(dwc3_suspend_usb2_phy);
++
+ static int dwc3_suspend_common(struct dwc3 *dwc, pm_message_t msg)
+ {
+-	u32 reg;
+ 	int i;
+ 	int ret;
+ 
+@@ -2567,6 +2580,8 @@
+ 		if (ret)
+ 			return ret;
+ 		synchronize_irq(dwc->irq_gadget);
++		if (dwc->glue_ops && dwc->glue_ops->prepare_gadget_suspend)
++			dwc->glue_ops->prepare_gadget_suspend(dwc);
+ 		dwc3_core_exit(dwc);
+ 		break;
+ 	case DWC3_GCTL_PRTCAP_HOST:
+@@ -2579,12 +2594,7 @@
+ 		/* Let controller to suspend HSPHY before PHY driver suspends */
+ 		if (dwc->dis_u2_susphy_quirk ||
+ 		    dwc->dis_enblslpm_quirk) {
+-			for (i = 0; i < dwc->num_usb2_ports; i++) {
+-				reg = dwc3_readl(dwc, DWC3_GUSB2PHYCFG(i));
+-				reg |=  DWC3_GUSB2PHYCFG_ENBLSLPM |
+-					DWC3_GUSB2PHYCFG_SUSPHY;
+-				dwc3_writel(dwc, DWC3_GUSB2PHYCFG(i), reg);
+-			}
++			dwc3_suspend_usb2_phy(dwc);
+ 
+ 			/* Give some time for USB2 PHY to suspend */
+ 			usleep_range(5000, 6000);
+--- a/drivers/usb/dwc3/glue.h
++++ b/drivers/usb/dwc3/glue.h
+@@ -72,6 +72,7 @@
+  * platform-specific work before or after calling these functions and delegate
+  * the core suspend/resume operations to the core driver.
+  */
++void dwc3_suspend_usb2_phy(struct dwc3 *dwc);
+ int dwc3_runtime_suspend(struct dwc3 *dwc);
+ int dwc3_runtime_resume(struct dwc3 *dwc);
+ int dwc3_runtime_idle(struct dwc3 *dwc);
+--- a/drivers/usb/dwc3/dwc3-qcom.c
++++ b/drivers/usb/dwc3/dwc3-qcom.c
+@@ -602,8 +602,30 @@
+ 	pm_runtime_mark_last_busy(qcom->dev);
+ }
+ 
++static void dwc3_qcom_prepare_gadget_suspend(struct dwc3 *dwc)
++{
++	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
++	void __iomem *events = qcom->qscratch_base + pwr_evnt_irq_stat_reg[0];
++	u32 val;
++
++	if (!of_device_is_compatible(dwc->dev->of_node, "qcom,sm8750-dwc3") ||
++	    !dwc->dis_u2_susphy_quirk || dwc->num_usb2_ports != 1)
++		return;
++
++	/*
++	 * SM8750 needs SUSPHY disabled during normal operation, but the
++	 * single eUSB2 PHY still needs the L2 handshake before power-off.
++	 * Clear stale W1C events, then leave the new event latched for
++	 * dwc3_qcom_suspend() to check. Core init restores the quirks.
++	 */
++	writel(PWR_EVNT_LPM_IN_L2_MASK | PWR_EVNT_LPM_OUT_L2_MASK, events);
++	dwc3_suspend_usb2_phy(dwc);
++	readl_poll_timeout(events, val, val & PWR_EVNT_LPM_IN_L2_MASK, 100, 10000);
++}
++
+ static struct dwc3_glue_ops dwc3_qcom_glue_ops = {
+ 	.pre_set_role	= dwc3_qcom_set_role_notifier,
++	.prepare_gadget_suspend = dwc3_qcom_prepare_gadget_suspend,
+ 	.pre_run_stop	= dwc3_qcom_run_stop_notifier,
+ };
+ 

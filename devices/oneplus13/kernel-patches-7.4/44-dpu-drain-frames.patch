@@ -1,0 +1,121 @@
+drm/msm/dpu: Wait for the CRTC frame count to drain on disable
+
+A previous frame event can run on the CRTC worker after the next
+kickoff has armed its completion. The old event can then signal the
+new completion even with a nonzero pending count. Disabling the CRTC
+can prematurely claim the outstanding bandwidth reference.
+
+Wait directly on the pending count and wake on the last decrement.
+This also covers a terminal panel-dead event. A late wake from a
+previous batch is harmless because the waiter rechecks the predicate.
+Keep the existing disable timeout and forced cleanup.
+
+---
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h
+@@ -10,6 +10,7 @@
+ #define _DPU_CRTC_H_
+ 
+ #include <linux/kthread.h>
++#include <linux/wait.h>
+ #include <drm/drm_crtc.h>
+ #include "dpu_kms.h"
+ #include "dpu_core_perf.h"
+@@ -141,11 +142,11 @@
+  * @dirty_list    : list of color processing features are dirty
+  * @ad_dirty: list containing ad properties that are dirty
+  * @ad_active: list containing ad properties that are active
+- * @frame_pending : Whether or not an update is pending
++ * @frame_pending : Number of in-flight frames
+  * @frame_events  : static allocation of in-flight frame events
+  * @frame_event_list : available frame event list
+  * @spin_lock     : spin lock for frame event, transaction status, etc...
+- * @frame_done_comp    : for frame_event_done synchronization
++ * @frame_done_wq : Wait for the frame event worker to drain pending frames
+  * @event_thread  : Pointer to event handler thread
+  * @event_worker  : Event worker queue
+  * @event_lock    : Spinlock around event handling code
+@@ -175,7 +176,7 @@
+ 	struct dpu_crtc_frame_event frame_events[DPU_CRTC_FRAME_EVENT_SIZE];
+ 	struct list_head frame_event_list;
+ 	spinlock_t spin_lock;
+-	struct completion frame_done_comp;
++	wait_queue_head_t frame_done_wq;
+ 
+ 	/* for handling internal event thread */
+ 	spinlock_t event_lock;
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+@@ -661,7 +661,6 @@
+ 	struct drm_crtc *crtc = fevent->crtc;
+ 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+ 	unsigned long flags;
+-	bool frame_done = false;
+ 
+ 	DPU_ATRACE_BEGIN("crtc_frame_event");
+ 
+@@ -679,22 +678,16 @@
+ 			trace_dpu_crtc_frame_event_done(DRMID(crtc),
+ 							fevent->event);
+ 			dpu_core_perf_crtc_release_bw(crtc);
++			wake_up_all(&dpu_crtc->frame_done_wq);
+ 		} else if (pending > 0) {
+ 			trace_dpu_crtc_frame_event_more_pending(DRMID(crtc),
+ 								fevent->event);
+ 		}
+-
+-		if (fevent->event & (DPU_ENCODER_FRAME_EVENT_DONE
+-					| DPU_ENCODER_FRAME_EVENT_ERROR))
+-			frame_done = true;
+ 	}
+ 
+ 	if (fevent->event & DPU_ENCODER_FRAME_EVENT_PANEL_DEAD)
+ 		DPU_ERROR("crtc%d ts:%lld received panel dead event\n",
+ 				crtc->base.id, ktime_to_ns(fevent->ts));
+-
+-	if (frame_done)
+-		complete_all(&dpu_crtc->frame_done_comp);
+ 
+ 	spin_lock_irqsave(&dpu_crtc->spin_lock, flags);
+ 	list_add_tail(&fevent->list, &dpu_crtc->frame_event_list);
+@@ -1038,8 +1031,10 @@
+ 	}
+ 
+ 	DPU_ATRACE_BEGIN("frame done completion wait");
+-	ret = wait_for_completion_timeout(&dpu_crtc->frame_done_comp,
+-			msecs_to_jiffies(DPU_CRTC_FRAME_DONE_TIMEOUT_MS));
++	/* An older event can wake us after the next frame was armed. */
++	ret = wait_event_timeout(dpu_crtc->frame_done_wq,
++				 !atomic_read(&dpu_crtc->frame_pending),
++				 msecs_to_jiffies(DPU_CRTC_FRAME_DONE_TIMEOUT_MS));
+ 	if (!ret) {
+ 		DRM_ERROR("frame done wait timed out, ret:%d\n", ret);
+ 		rc = -ETIMEDOUT;
+@@ -1056,7 +1051,6 @@
+ {
+ 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+ 
+-	reinit_completion(&dpu_crtc->frame_done_comp);
+ 	if (atomic_inc_return(&dpu_crtc->frame_pending) == 1) {
+ 		/* acquire bandwidth and other resources */
+ 		DRM_DEBUG_ATOMIC("crtc%d first commit\n", crtc->base.id);
+@@ -1266,7 +1260,7 @@
+ 			dpu_encoder_assign_crtc(encoder, NULL);
+ 	}
+ 
+-	/* wait for frame_event_done completion */
++	/* Wait for all pending frame events. */
+ 	if (_dpu_crtc_wait_for_frame_done(crtc))
+ 		DPU_ERROR("crtc%d wait for frame done failed;frame_pending%d\n",
+ 				crtc->base.id,
+@@ -1940,7 +1934,7 @@
+ 	spin_lock_init(&dpu_crtc->spin_lock);
+ 	atomic_set(&dpu_crtc->frame_pending, 0);
+ 
+-	init_completion(&dpu_crtc->frame_done_comp);
++	init_waitqueue_head(&dpu_crtc->frame_done_wq);
+ 
+ 	INIT_LIST_HEAD(&dpu_crtc->frame_event_list);
+ 

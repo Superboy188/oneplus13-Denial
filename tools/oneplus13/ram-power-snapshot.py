@@ -5,6 +5,8 @@
 Run via ssh root@172.16.13.1 python3 - < tools/oneplus13/ram-power-snapshot.py
 before unplugging and again after wake. Compare on the host with --compare A B.
 No RTC, regulator, suspend, or wake source settings are changed.
+--idle-window SECONDS waits for battery power and panel off, then emits a
+single JSON pair. Redirect stdout to RAM from a transient service, not SSH.
 """
 import argparse
 import json
@@ -18,6 +20,9 @@ import time
 DEBUG = Path("/sys/kernel/debug")
 CPU = Path("/sys/devices/system/cpu")
 SOC = ("aosd", "cxsd", "ddr")
+IBS_COUNTERS = ('ibs_sent_sleeps', 'ibs_sent_wakes', 'ibs_sent_wake_acks',
+                'ibs_recv_sleeps', 'ibs_recv_wakes', 'ibs_recv_wake_acks',
+                'tx_votes_on', 'tx_votes_off', 'rx_votes_on', 'rx_votes_off')
 
 
 def read(path):
@@ -163,6 +168,104 @@ def drm_planes(state):
     return planes
 
 
+def ddr_requests(summary):
+    """Report each EBI once, including active-only BWMON requests.
+
+    Read the aggregate from the provider. Traversing all hops, or summing
+    peaks, would double count paths. A nonzero request is not a DRAM clock.
+    """
+    if not summary or 'tag' not in summary.splitlines()[0].split():
+        return None
+    endpoints = {}
+    target = None
+    for line in summary.splitlines()[1:]:
+        fields = line.split()
+        if not line.startswith(' '):
+            target = None
+            if (len(fields) == 3 and fields[0].split('@')[0] == 'ebi'
+                    and all(v.isdecimal() for v in fields[1:])):
+                target = dict(avg_kBps=int(fields[1]), peak_kBps=int(fields[2]), requests=[])
+                endpoints[fields[0]] = target
+        elif target is not None:
+            if len(fields) != 4 or not all(v.isdecimal() for v in fields[1:]):
+                return None
+            tag, avg, peak = map(int, fields[1:])
+            if avg or peak:
+                target['requests'].append(dict(device=fields[0], tag=tag,
+                                               avg_kBps=avg, peak_kBps=peak))
+    return endpoints or None
+
+
+def sleep_votes(summary):
+    """Group nonzero requests that reach the Qualcomm RPMh SLEEP bucket.
+
+    Each hop prints the same consumer vote; summing them would inflate it.
+    Tag zero defaults to ALWAYS in qcom_icc_aggregate(). A request is not
+    proof of a firmware vote, throughput, or a prevented sleep transition.
+    """
+    if not summary or 'tag' not in summary.splitlines()[0].split():
+        return None
+    node = None
+    groups = {}
+    for line in summary.splitlines()[1:]:
+        fields = line.split()
+        if not line.startswith(' '):
+            node = fields[0] if len(fields) == 3 else None
+            continue
+        if node is None or len(fields) != 4 or not all(v.isdecimal() for v in fields[1:]):
+            continue
+        tag, avg, peak = map(int, fields[1:])
+        if (tag == 0 or tag & 4) and (avg or peak):
+            groups.setdefault((fields[0], tag, avg, peak), set()).add(node)
+    return [dict(device=dev, tag=tag, avg_kBps=avg, peak_kBps=peak, nodes=sorted(nodes))
+            for (dev, tag, avg, peak), nodes in sorted(groups.items())]
+
+
+def ibs_stats(root):
+    """IBS votes describe protocol state, not the physical UART clock."""
+    fields = 'tx_ibs_state rx_ibs_state tx_vote rx_vote ' + ' '.join(IBS_COUNTERS)
+    return {path.parent.name: attrs(path, fields) for path in root.glob('hci*/ibs')}
+
+
+def idle_state():
+    """Use cumulative PM counters; neither wake clock providers nor poll devices."""
+    genpd = DEBUG / 'pm_genpd'
+    platform = Path('/sys/bus/platform/devices')
+    supply = Path('/sys/class/power_supply')
+    domains = {}
+    for name in ('power-domain-system', 'power-domain-cluster0', 'power-domain-cluster1',
+                 'mmcx', 'mdss_gdsc', 'gpu_cc_cx_gdsc', 'gcc_usb30_prim_gdsc',
+                 'gcc_usb3_phy_gdsc', 'gcc_pcie_0_gdsc', 'gcc_pcie_0_phy_gdsc',
+                 'gcc_ufs_mem_phy_gdsc', 'gcc_ufs_phy_gdsc'):
+        rows = read(genpd / name / 'idle_states') or ''
+        for state, ms, usage in re.findall(r'^(S[0-9]+)\s+(\d+)\s+(\d+)', rows, re.M):
+            domains[f'{name}/{state}'] = {'ms': int(ms), 'entries': int(usage)}
+    irqs = {}
+    lines = (read('/proc/interrupts') or '').splitlines()
+    if lines:
+        cpus = len(lines[0].split())
+        for line in lines[1:]:
+            fields = line.split()
+            if len(fields) > cpus + 1 and all(n.isdigit() for n in fields[1:cpus+1]):
+                irqs[fields[0] + fields[-1]] = sum(map(int, fields[1:cpus+1]))
+    devices = [p for p in platform.iterdir() if p.name.endswith((
+        '.dsi', '.display-controller', '.display-subsystem', '.gpu', '.gmu',
+        '.video-codec', '.pcie', '.usb', '.ufs', '.serial'))]
+    pci = list(Path('/sys/bus/pci/devices').glob('*'))
+    devices.extend(pci)
+    return {
+        'dpms': {p.parent.name: read(p) for p in Path('/sys/class/drm').glob('card*-DSI-*/dpms')},
+        'power_inputs': {p.parent.name: read(p) for p in supply.glob('*/online')},
+        'genpd': domains, 'irqs': irqs,
+        'ibs': ibs_stats(DEBUG / 'bluetooth'),
+        # power_state is cached. Reading live link registers can wake the link.
+        'pci_power': {p.name: read(p / 'power_state') for p in pci},
+        'runtime': {p.name: attrs(p / 'power', 'control runtime_enabled runtime_usage runtime_active_kids '
+                                  'runtime_status runtime_active_time runtime_suspended_time')
+                    for p in devices},
+    }
+
+
 def snapshot():
     stats = DEBUG / "qcom_stats"
     sleep = {}
@@ -189,7 +292,10 @@ def snapshot():
         "boot_id": read("/proc/sys/kernel/random/boot_id"),
         "boottime": time.clock_gettime(time.CLOCK_BOOTTIME),
         "monotonic": time.monotonic(),
+        "idle_state": idle_state(),
         "mem_sleep": read("/sys/power/mem_sleep"),
+        "pm_test": read("/sys/power/pm_test"),
+        "pm_test_waits_in_log": log.stdout.count("PM: suspend debug: Waiting for ") if not log.returncode else None,
         "suspend": {p.name: read(p) for p in Path("/sys/power/suspend_stats").glob("*")},
         "sleep": sleep,
         "suspend_trace": suspend_trace(log.stdout, read(DEBUG / "cmd-db")) if not log.returncode else None,
@@ -228,6 +334,9 @@ def snapshot():
         "prepared_clocks": prepared_clocks(DEBUG / "clk"),
         "domains": [row.strip() for row in (domains or "").splitlines()
                     if re.match(r"^(cx|mxc|mmcx|gfx|mx)\s", row)],
+        "ddr_requests": ddr_requests(votes),
+        "icc_initial_votes": read(DEBUG / "interconnect/initial_votes"),
+        "icc_sleep_requests": sleep_votes(votes),
         "icc_tag7": sorted({" ".join(row.split()) for row in (votes or "").splitlines()
                             if re.match(r"^\s*\S+\s+7\s+\d+\s+\d+\s*$", row)
                             and any(int(v) for v in row.split()[2:])}),
@@ -247,9 +356,9 @@ def compare(before, after):
             return None
         return int(b) - int(a)
 
-    def residency_delta(first, last):
+    def residency_delta(first, last, keys=("count", "ticks")):
         return {name: {key: delta(first.get(name, {}).get(key), last.get(name, {}).get(key))
-                       for key in ("count", "ticks")} for name in sorted(first.keys() | last.keys())}
+                       for key in keys} for name in sorted(first.keys() | last.keys())}
 
     changes = residency_delta(before["sleep"], after["sleep"])
     first = ddr_frequency_ticks(before.get("ddr_stats"))
@@ -258,12 +367,54 @@ def compare(before, after):
     freq = {k: delta(first.get(k), last.get(k)) for k in first.keys() | last.keys()}
     suspends = {k: delta(before["suspend"].get(k), after["suspend"].get(k))
                 for k in ("success", "fail")}
+    # A failed device resume need not change the top-level fail counter.
+    failures = {key: delta(before['suspend'].get(key), after['suspend'].get(key))
+                for key in sorted(before['suspend'].keys() | after['suspend'].keys())
+                if key.startswith('failed_')}
+    # pm_test can increment success without entering sleep. Its wake IRQ is stale.
+    debug_waits = delta(before.get('pm_test_waits_in_log'), after.get('pm_test_waits_in_log'))
+    start, end = (s.get('idle_state', {}) for s in (before, after))
+    irqs = {k: delta(v, end.get('irqs', {}).get(k)) for k, v in start.get('irqs', {}).items()}
+    battery = [s.get('battery', {}) for s in (before, after)]
+    # Endpoints cannot exclude a cable reconnect or a brief screen wake in between.
+    dark = all(s.get('dpms') and set(s['dpms'].values()) == {'Off'} for s in (start, end))
+    unplugged = all({'qcom-battmgr-usb', 'qcom-battmgr-wls'} <= s.get('power_inputs', {}).keys()
+                    and set(s['power_inputs'].values()) == {'0'} for s in (start, end))
+    discharging = all(b.get('status') == 'Discharging' for b in battery)
+    charge = [b.get('charge_counter') for b in battery]
+    used = None
+    if unplugged and discharging and all(str(c).isdigit() for c in charge):
+        used = delta(charge[1], charge[0])
+    start_votes, end_votes = (s.get('icc_sleep_requests') for s in (before, after))
+    common_votes = None
+    if start_votes is not None and end_votes is not None:
+        common_votes = [v for v in start_votes if v in end_votes]
+    # A test wait leaves normal suspend statistics but no trustworthy wake IRQ.
+    real_resume = suspends['success'] and not debug_waits and wall - awake > 0.001
     return {
         "kernel": after["kernel"],
+        "ddr_requests_endpoints": [s.get('ddr_requests') for s in (before, after)],
+        "icc_sleep_requests_at_both_ends": common_votes,
+        "panel_off_at_both_ends": dark,
+        "discharging_unplugged_at_both_ends": unplugged and discharging,
+        "charge_drop_uAh": used,
+        "genpd_idle_delta": residency_delta(start.get('genpd', {}), end.get('genpd', {}),
+                                             ('ms', 'entries')),
+        "runtime_delta_ms": residency_delta(start.get('runtime', {}), end.get('runtime', {}),
+                                              ('runtime_active_time', 'runtime_suspended_time')),
+        "ibs_delta": residency_delta(start.get('ibs', {}), end.get('ibs', {}), IBS_COUNTERS),
+        "pci_power_endpoints": [s.get('pci_power') for s in (start, end)],
+        "top_irq_delta": sorted(((k, v) for k, v in irqs.items() if v),
+                                key=lambda pair: -pair[1])[:15],
         "suspended_seconds": round(wall - awake, 3),
         "suspend_delta": suspends,
+        "pm_stage_failure_delta": failures,
+        "last_pm_failure": {key: after['suspend'].get(key) for key in
+                            ('last_failed_step', 'last_failed_dev', 'last_failed_errno')}
+                           if any(failures.values()) else None,
+        "pm_test_waits_delta": debug_waits,
         # pm_wakeup_irq may still refer to a sleep before the first snapshot.
-        "last_wake_irq": after.get("last_wake_irq") if suspends["success"] else None,
+        "last_wake_irq": after.get("last_wake_irq") if real_resume else None,
         "suspend_trace": after.get("suspend_trace") if suspends == {"success": 1, "fail": 0} else None,
         "sample_seconds": round(wall, 3),
         "ddr_mhz_seconds_in_sample": {k: round(t / 19200000, 3) if t is not None else None
@@ -281,9 +432,37 @@ def compare(before, after):
     }
 
 
+def idle_window(seconds):
+    """Wait at most three minutes for cable removal, then sleep between endpoints."""
+    if seconds < 1:
+        raise ValueError('Positive sample duration required')
+    supply = Path('/sys/class/power_supply')
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        panels = Path('/sys/class/drm').glob('card*-DSI-*/dpms')
+        if ({read(p) for p in panels} == {'Off'} and
+                all(read(supply / f'qcom-battmgr-{port}/online') == '0' for port in ('usb', 'wls'))):
+            break
+        time.sleep(1)
+    else:
+        raise TimeoutError('No screen-off battery interval')
+    time.sleep(18)  # Allow USB teardown and runtime autosuspend before the first sample.
+    before = snapshot()
+    time.sleep(seconds)
+    after = snapshot()
+    return {'before': before, 'after': after, 'delta': compare(before, after)}
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--compare", nargs=2, type=Path, metavar=("BEFORE", "AFTER"))
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--compare", nargs=2, type=Path, metavar=("BEFORE", "AFTER"))
+    mode.add_argument("--idle-window", type=int, metavar="SECONDS")
     args = parser.parse_args()
-    result = compare(*(json.loads(p.read_text()) for p in args.compare)) if args.compare else snapshot()
+    if args.idle_window is not None:
+        result = idle_window(args.idle_window)
+    elif args.compare:
+        result = compare(*(json.loads(p.read_text()) for p in args.compare))
+    else:
+        result = snapshot()
     print(json.dumps(result, indent=2, sort_keys=True))

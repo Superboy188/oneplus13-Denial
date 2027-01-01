@@ -1,0 +1,23 @@
+PCI: qcom: Propagate host setup failures during noirq resume
+
+The DWC core already handles a missing endpoint in its link wait.
+Errors propagated by dw_pcie_resume_noirq() instead mean the host
+failed to resume. Do not access DBI via qcom_pcie_icc_opp_update()
+when host clocks and supplies may have already been disabled.
+
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -2547,12 +2547,8 @@
+ 			goto disable_icc_cpu;
+ 		}
+ 
+-		/*
+-		 * Ignore -ENODEV & -EIO here since it is expected when no
+-		 * endpoint is connected to the PCIe link.
+-		 */
+ 		ret = dw_pcie_resume_noirq(pcie->pci);
+-		if (ret && ret != -ENODEV && ret != -EIO)
++		if (ret)
+ 			goto disable_icc_mem;
+ 	} else {
+ 		if (pm_suspend_target_state != PM_SUSPEND_MEM) {

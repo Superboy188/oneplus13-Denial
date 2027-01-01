@@ -1,0 +1,31 @@
+power: supply: qcom_battmgr: reject unrelated responses and retain first OTG error
+
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -1891,7 +1891,7 @@
+ 		break;
+ 	default:
+ 		dev_warn(battmgr->dev, "unknown message %#x\n", opcode);
+-		break;
++		return;
+ 	}
+ 
+ out_complete:
+--- a/drivers/power/supply/oneplus13-otg-kernel.h
++++ b/drivers/power/supply/oneplus13-otg-kernel.h
+@@ -71,11 +71,14 @@
+ 		ret = battmgr->op13_otg_error;
+ 	if (ret)
+ 		battmgr->op13_otg_poisoned = true;
+-	if (battmgr->op13_otg_poisoned || !battmgr->service_up)
++	if (!ret && (battmgr->op13_otg_poisoned || !battmgr->service_up))
+ 		ret = -EHOSTDOWN;
+ 	if (!ret)
+ 		*value = battmgr->op13_otg_value;
+ 	spin_unlock_irqrestore(&battmgr->op13_otg_lock, flags);
++	if (ret)
++		dev_err_once(battmgr->dev, "OTG opcode %#x property %u failed: %d\n",
++			     opcode, property, ret);
+ 	return ret;
+ }
+ 

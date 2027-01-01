@@ -1,0 +1,175 @@
+pstore: Add opt-in persistent PM callback boundary tracing
+
+Record directly through the existing atomic console writer so suspended
+consoles and VT switching are not needed. Registration is root-only and
+defaults off. No trace probes are installed while disabled; unregister
+waits for in-flight probes before the backend can disappear. No RTC or
+block storage is accessed by this diagnostic.
+
+--- a/include/trace/events/power.h
++++ b/include/trace/events/power.h
+@@ -214,6 +214,11 @@
+ );
+ 
+ #ifdef CONFIG_PM_SLEEP
++/* Optional persistent diagnostics need the actual callback before it runs. */
++DECLARE_TRACE_EVENT(device_pm_callback_enter,
++	TP_PROTO(struct device *dev, void *callback, const char *phase, int event),
++	TP_ARGS(dev, callback, phase, event));
++
+ TRACE_EVENT(device_pm_callback_start,
+ 
+ 	TP_PROTO(struct device *dev, const char *pm_ops, int event),
+--- a/drivers/base/power/main.c
++++ b/drivers/base/power/main.c
+@@ -45,6 +45,9 @@
+ #define MODULE_PARAM_PREFIX "pm."
+ 
+ typedef int (*pm_callback_t)(struct device *);
++
++EXPORT_TRACEPOINT_SYMBOL_GPL(device_pm_callback_enter);
++EXPORT_TRACEPOINT_SYMBOL_GPL(device_pm_callback_end);
+ 
+ /*
+  * The entries in the dpm_list list are in a depth first order, simply
+@@ -509,6 +512,7 @@
+ 	calltime = initcall_debug_start(dev, cb);
+ 
+ 	pm_dev_dbg(dev, state, info);
++	trace_device_pm_callback_enter(dev, cb, info, state.event);
+ 	trace_device_pm_callback_start(dev, info, state.event);
+ 	error = cb(dev);
+ 	trace_device_pm_callback_end(dev, error);
+@@ -1920,6 +1924,7 @@
+ 
+ 	calltime = initcall_debug_start(dev, cb);
+ 
++	trace_device_pm_callback_enter(dev, cb, info, state.event);
+ 	trace_device_pm_callback_start(dev, info, state.event);
+ 	error = cb(dev, state);
+ 	trace_device_pm_callback_end(dev, error);
+--- a/fs/pstore/platform.c
++++ b/fs/pstore/platform.c
+@@ -26,6 +26,10 @@
+ #include <linux/workqueue.h>
+ #include <linux/zlib.h>
+ 
++#if defined(CONFIG_PSTORE_PM_CALLBACKS)
++#include <trace/events/power.h>
++#endif
++
+ #include "internal.h"
+ 
+ /*
+@@ -412,6 +416,83 @@
+ 	psinfo->write(&record);
+ }
+ 
++#ifdef CONFIG_PSTORE_PM_CALLBACKS
++/* Use the console backend's atomic writer, even with consoles suspended. */
++static bool pm_callbacks;
++
++static void pstore_pm_enter(void *unused, struct device *dev, void *callback,
++			    const char *phase, int event)
++{
++	char buf[256];
++	int len;
++
++	len = scnprintf(buf, sizeof(buf), "PMCB enter %s %s %ps %s event=%d\n",
++			dev_driver_string(dev), dev_name(dev), callback,
++			phase ?: "none", event);
++	pstore_console_write(NULL, buf, len);
++	wmb();
++}
++
++static void pstore_pm_exit(void *unused, struct device *dev, int error)
++{
++	char buf[192];
++	int len;
++
++	len = scnprintf(buf, sizeof(buf), "PMCB exit %s %s error=%d\n",
++			dev_driver_string(dev), dev_name(dev), error);
++	pstore_console_write(NULL, buf, len);
++	wmb();
++}
++
++/* Caller holds psinfo_lock; unregister waits for in-flight callbacks. */
++static void pstore_pm_stop(void)
++{
++	if (!pm_callbacks)
++		return;
++	unregister_trace_device_pm_callback_enter(pstore_pm_enter, NULL);
++	unregister_trace_device_pm_callback_end(pstore_pm_exit, NULL);
++	tracepoint_synchronize_unregister();
++	pm_callbacks = false;
++}
++
++static int pstore_pm_set(const char *val, const struct kernel_param *kp)
++{
++	bool enable;
++	int ret;
++
++	ret = kstrtobool(val, &enable);
++	if (ret)
++		return ret;
++	guard(mutex)(&psinfo_lock);
++	if (!enable) {
++		pstore_pm_stop();
++		return 0;
++	}
++	if (pm_callbacks)
++		return 0;
++	if (!psinfo || !(psinfo->flags & PSTORE_FLAGS_CONSOLE))
++		return -ENODEV;
++	ret = register_trace_device_pm_callback_enter(pstore_pm_enter, NULL);
++	if (ret)
++		return ret;
++	ret = register_trace_device_pm_callback_end(pstore_pm_exit, NULL);
++	if (ret) {
++		unregister_trace_device_pm_callback_enter(pstore_pm_enter, NULL);
++		tracepoint_synchronize_unregister();
++		return ret;
++	}
++	pm_callbacks = true;
++	return 0;
++}
++
++static const struct kernel_param_ops pstore_pm_ops = {
++	.set = pstore_pm_set,
++	.get = param_get_bool,
++};
++module_param_cb(pm_callbacks, &pstore_pm_ops, &pm_callbacks, 0600);
++MODULE_PARM_DESC(pm_callbacks, "Record PM callback boundaries directly to the console backend");
++#endif
++
+ static struct console pstore_console = {
+ 	.write	= pstore_console_write,
+ 	.index	= -1,
+@@ -432,6 +513,9 @@
+ 
+ static void pstore_unregister_console(void)
+ {
++#ifdef CONFIG_PSTORE_PM_CALLBACKS
++	pstore_pm_stop();
++#endif
+ 	unregister_console(&pstore_console);
+ }
+ #else
+--- a/fs/pstore/Kconfig
++++ b/fs/pstore/Kconfig
+@@ -40,6 +40,15 @@
+ 	help
+ 	  When the option is enabled, pstore will log all kernel
+ 	  messages, even if no oops or panic happened.
++
++config PSTORE_PM_CALLBACKS
++	bool "Persistent device PM callback diagnostics"
++	depends on PSTORE_CONSOLE && PM_SLEEP_DEBUG && TRACING_SUPPORT
++	select TRACING
++	help
++	  Provide a default-off root-only switch to record device PM callback
++	  boundaries through the atomic console backend, including when the
++	  consoles are suspended. Does not enable function tracing.
+ 
+ config PSTORE_PMSG
+ 	bool "Log user space messages"

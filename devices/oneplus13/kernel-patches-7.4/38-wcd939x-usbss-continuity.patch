@@ -1,0 +1,161 @@
+usb: typec: wcd939x: keep USB2 connected across SBU-only transitions
+
+--- a/drivers/usb/typec/mux/wcd939x-usbss.c
++++ b/drivers/usb/typec/mux/wcd939x-usbss.c
+@@ -197,6 +197,8 @@
+ 	enum typec_orientation orientation;
+ 	unsigned long mode;
+ 	unsigned int svid;
++	bool configured;
++	bool usb_connected;
+ };
+ 
+ static const struct regmap_range_cfg wcd939x_usbss_ranges[] = {
+@@ -250,7 +252,7 @@
+ 	    (!usbss->svid && (usbss->mode == TYPEC_MODE_USB2 ||
+ 			      usbss->mode == TYPEC_MODE_USB3))) {
+ 		enable_usb = true;
+-	} else if (usbss->svid) {
++	} else if (usbss->svid == USB_TYPEC_DP_SID) {
+ 		switch (usbss->mode) {
+ 		/* DP Only */
+ 		case TYPEC_DP_STATE_C:
+@@ -268,12 +270,42 @@
+ 		default:
+ 			return -EOPNOTSUPP;
+ 		}
+-	} else if (usbss->mode == TYPEC_MODE_AUDIO) {
++	} else if (!usbss->svid && usbss->mode == TYPEC_MODE_AUDIO) {
+ 		enable_audio = true;
+ 	} else {
+ 		return -EOPNOTSUPP;
+ 	}
+ 
++	/*
++	 * USB2 is already routed in SAFE mode. Changing only SBU routing
++	 * (e.g. USB to DP pin D) must not disconnect an enumerating hub.
++	 * D+/D- are independent of plug orientation.
++	 */
++	if (enable_usb && usbss->usb_connected) {
++		ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_SWITCH_SETTINGS_ENABLE,
++					WCD_USBSS_SWITCH_SETTINGS_ENABLE_DP_AUXP_TO_MGX_SWITCHES |
++					WCD_USBSS_SWITCH_SETTINGS_ENABLE_DP_AUXM_TO_MGX_SWITCHES);
++		if (ret)
++			return ret;
++
++		ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_SWITCH_SELECT0,
++					WCD_USBSS_SWITCH_SELECT0_DP_AUXP_SWITCHES |
++					WCD_USBSS_SWITCH_SELECT0_DP_AUXM_SWITCHES);
++		if (ret)
++			return ret;
++
++		usleep_range(35, 1000);
++		ret = regmap_update_bits(usbss->regmap, WCD_USBSS_EQUALIZER1,
++					 WCD_USBSS_EQUALIZER1_EQ_EN,
++					 usbss->mode == TYPEC_STATE_SAFE ? 0 :
++					 WCD_USBSS_EQUALIZER1_EQ_EN);
++		if (ret)
++			return ret;
++
++		goto setup_aux;
++	}
++
++	usbss->usb_connected = false;
+ 	/* Disable all switches */
+ 	ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_SWITCH_SETTINGS_ENABLE,
+ 				WCD_USBSS_SWITCH_SETTINGS_ENABLE_DP_AUXP_TO_MGX_SWITCHES |
+@@ -324,6 +356,9 @@
+ 	ret = regmap_write_bits(usbss->regmap, WCD_USBSS_AUDIO_FSM_START,
+ 				WCD_USBSS_AUDIO_FSM_START_AUDIO_FSM_AUDIO_TRIG,
+ 				WCD_USBSS_AUDIO_FSM_START_AUDIO_FSM_AUDIO_TRIG);
++
++	if (ret)
++		return ret;
+ 
+ 	/* 35us to allow the SBU switch to turn off */
+ 	usleep_range(35, 1000);
+@@ -444,11 +479,14 @@
+ 			return ret;
+ 
+ 		/* Default Linearlizer coefficients */
+-		for (i = 0; i < ARRAY_SIZE(wcd939x_usbss_coeff_init); ++i)
+-			regmap_update_bits(usbss->regmap,
++		for (i = 0; i < ARRAY_SIZE(wcd939x_usbss_coeff_init); ++i) {
++			ret = regmap_update_bits(usbss->regmap,
+ 					   wcd939x_usbss_coeff_init[i].offset,
+ 					   wcd939x_usbss_coeff_init[i].mask,
+ 					   wcd939x_usbss_coeff_init[i].value);
++			if (ret)
++				return ret;
++		}
+ 
+ 		return 0;
+ 	}
+@@ -487,8 +525,10 @@
+ 				      WCD_USBSS_SWITCH_SETTINGS_ENABLE_DNL_SWITCHES);
+ 		if (ret)
+ 			return ret;
+-	}
+-
++		usbss->usb_connected = true;
++	}
++
++setup_aux:
+ 	/* Enable DP AUX muxes */
+ 	if (enable_dp) {
+ 		/* Update Leakage Canceller Coefficient for AUXP pins */
+@@ -523,6 +563,8 @@
+ 		ret = regmap_set_bits(usbss->regmap, WCD_USBSS_SWITCH_SETTINGS_ENABLE,
+ 				      WCD_USBSS_SWITCH_SETTINGS_ENABLE_DP_AUXP_TO_MGX_SWITCHES |
+ 				      WCD_USBSS_SWITCH_SETTINGS_ENABLE_DP_AUXM_TO_MGX_SWITCHES);
++		if (ret)
++			return ret;
+ 
+ 		/* 15us to allow the SBU switch to turn on again */
+ 		usleep_range(15, 1000);
+@@ -539,10 +581,11 @@
+ 
+ 	mutex_lock(&usbss->lock);
+ 
+-	if (usbss->orientation != orientation) {
++	if (!usbss->configured || usbss->orientation != orientation) {
+ 		usbss->orientation = orientation;
+ 
+ 		ret = wcd939x_usbss_set(usbss);
++		usbss->configured = !ret;
+ 	}
+ 
+ 	mutex_unlock(&usbss->lock);
+@@ -558,19 +601,17 @@
+ 				 struct typec_mux_state *state)
+ {
+ 	struct wcd939x_usbss *usbss = typec_mux_get_drvdata(mux);
++	unsigned int svid = state->alt ? state->alt->svid : 0;
+ 	int ret = 0;
+ 
+ 	mutex_lock(&usbss->lock);
+ 
+-	if (usbss->mode != state->mode) {
++	if (!usbss->configured || usbss->mode != state->mode || usbss->svid != svid) {
+ 		usbss->mode = state->mode;
+-
+-		if (state->alt)
+-			usbss->svid = state->alt->svid;
+-		else
+-			usbss->svid = 0; // No SVID
++		usbss->svid = svid;
+ 
+ 		ret = wcd939x_usbss_set(usbss);
++		usbss->configured = !ret;
+ 	}
+ 
+ 	mutex_unlock(&usbss->lock);
+@@ -699,6 +740,8 @@
+ 	ret = wcd939x_usbss_set(usbss);
+ 	if (ret)
+ 		goto err_regulator_disable;
++
++	usbss->configured = true;
+ 
+ 	sw_desc.drvdata = usbss;
+ 	sw_desc.fwnode = dev_fwnode(dev);

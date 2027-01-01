@@ -4,6 +4,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 PATH = (
@@ -29,7 +30,7 @@ class SuspendPreparationTests(unittest.TestCase):
         SUSPEND.MEM_SLEEP = root / "mem-sleep"
         SUSPEND.RAM_MARKER.write_text("", encoding="utf-8")
         SUSPEND.POWER_STATE.write_text("freeze mem disk\n", encoding="utf-8")
-        SUSPEND.MEM_SLEEP.write_text("s2idle [deep]\n", encoding="utf-8")
+        SUSPEND.MEM_SLEEP.write_text("[s2idle] deep\n", encoding="utf-8")
         SUSPEND.RTC.mkdir()
         (SUSPEND.RTC / "name").write_text("rtc-test\n")
         (SUSPEND.RTC / "since_epoch").write_text("1000\n")
@@ -77,6 +78,41 @@ class SuspendPreparationTests(unittest.TestCase):
             SUSPEND.MEM_SLEEP.read_text(encoding="utf-8"),
             "[s2idle] deep\n",
         )
+
+    def test_deep_and_mem_only_kernels_are_rejected_before_alarm_change(self):
+        with self.assertRaisesRegex(ValueError, "Only s2idle"):
+            SUSPEND.prepare(15, "deep")
+        SUSPEND.POWER_STATE.write_text("mem disk\n")
+        with self.assertRaisesRegex(ValueError, "Direct s2idle"):
+            SUSPEND.prepare(15)
+        self.assertEqual((SUSPEND.RTC / "wakealarm").read_text().strip(), "0")
+
+    def test_stale_deep_request_cannot_enter(self):
+        SUSPEND.STATE.mkdir()
+        (SUSPEND.STATE / "result.json").write_text(SUSPEND.json.dumps({
+            "mode": "prepare", "pass": True, "sleep_mode": "deep",
+            "scope": "ONEPLUS13_RAM_RTC_DEEP_SUSPEND",
+        }))
+        with self.assertRaisesRegex(ValueError, "s2idle must be prepared"):
+            SUSPEND.enter()
+
+    @unittest.skipUnless(hasattr(SUSPEND.time, "CLOCK_BOOTTIME"), "Linux clocks required")
+    def test_entry_still_uses_freeze_after_mem_sleep_changes(self):
+        SUSPEND.prepare(15)
+        SUSPEND.MEM_SLEEP.write_text("s2idle [deep]\n")
+        watchdog = SUSPEND.STATE / "watchdog0"
+        watchdog.mkdir()
+        (watchdog / "identity").write_text("Gunyah Watchdog")
+        (watchdog / "state").write_text("inactive")
+        with patch.object(Path, "glob", return_value=[watchdog]), \
+                patch.object(SUSPEND.os, "open", return_value=42), \
+                patch.object(SUSPEND.os, "write"), patch.object(SUSPEND.os, "close"), \
+                patch.object(SUSPEND, "ioctl_int", return_value=32), \
+                patch.object(SUSPEND.time, "clock_gettime", side_effect=[100, 115]), \
+                self.assertRaises(SystemExit) as done:
+            SUSPEND.enter()
+        self.assertEqual(done.exception.code, 0)
+        self.assertEqual(SUSPEND.POWER_STATE.read_text(), "freeze")
 
     def test_bad_duration_is_rejected_before_alarm_change(self):
         for value in (4, 21, 32, 45, 46):

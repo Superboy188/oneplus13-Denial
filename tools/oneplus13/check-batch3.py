@@ -3,6 +3,7 @@
 """Host regression tests against the prepared Linux 7.4 sources."""
 from pathlib import Path
 import hashlib
+import os
 import re
 import resource
 import signal
@@ -71,6 +72,30 @@ def host(name, functions, mutation):
                     raise ValueError(f'{name} mutation was not rejected')
 
 
+def frame_controls(crtc):
+    names = ('dpu_crtc_frame_event_work', '_dpu_crtc_wait_for_frame_done',
+             'dpu_crtc_arm_frame', 'dpu_crtc_kickoff_clone_mode',
+             'dpu_crtc_commit_kickoff', 'dpu_crtc_disable')
+    require(crtc, 'init_waitqueue_head(&dpu_crtc->frame_done_wq)',
+            'msecs_to_jiffies(DPU_CRTC_FRAME_DONE_TIMEOUT_MS)')
+    # Recover the actual completion implementation in isolation, even if
+    # TMPDIR is inside this repository. Never patch the prepared tree.
+    with tempfile.TemporaryDirectory() as tmp:
+        scratch = Path(tmp).resolve()
+        path = Path('drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c')
+        target = scratch / path
+        target.parent.mkdir(parents=True)
+        target.write_text(crtc)
+        subprocess.run(['git', 'apply', '--reverse', f'--include={path}',
+                        PATCHES / '44-dpu-drain-frames.patch'], cwd=scratch, check=True,
+                       env={**os.environ, 'GIT_CEILING_DIRECTORIES': str(scratch.parent)})
+        previous = target.read_text()
+    require(previous, 'wait_for_completion_timeout(&dpu_crtc->frame_done_comp,')
+    mutation = ('dpu_crtc_arm_frame(crtc);', '/* lost registration */')
+    host('frame', ['#define PRE_DRAIN', *[extract(previous, f) for f in names]], mutation)
+    host('frame', [extract(crtc, f) for f in names], mutation)
+
+
 def run(src, config):
     config_check(config.read_text())
     ath = src / 'drivers/net/wireless/ath/ath12k'
@@ -87,6 +112,7 @@ def run(src, config):
         raise ValueError('Atomic test acquired a bandwidth reference')
     require(extract(crtc, 'dpu_crtc_commit_kickoff'), 'atomic_inc(&dpu_kms->bandwidth_ref)',
             'dpu_core_perf_crtc_release_bw(crtc)')
+    frame_controls(crtc)
     plane = (dpu / 'dpu_plane.c').read_text()
     rect = (drm / 'drm_rect.c').read_text()
     host('dpu', [

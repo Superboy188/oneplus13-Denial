@@ -28,7 +28,7 @@
         #address-cells = <2>;
         #size-cells = <2>;
         ranges;
-        bootargs = "rdinit=/init panic=15 oneplus13.watchdog=300";
+        bootargs = "rdinit=/init panic=15 mem_sleep_default=s2idle oneplus13.watchdog=300";
         framebuffer@fc800000 {
             compatible = "simple-framebuffer";
             reg = <0x0 0xfc800000 0x0 0x2b00000>;
@@ -590,8 +590,8 @@
     status = "okay";
 };
 &usb_dp_qmpphy {
-    vdda-phy-supply = <&vreg_l3g_1p2>;
-    vdda-pll-supply = <&vreg_l2d_0p88>;
+    vdda-phy-supply = <&vreg_l2d_0p88>;
+    vdda-pll-supply = <&vreg_l3g_1p2>;
     status = "okay";
 };
 &usb { dr_mode = "peripheral"; status = "okay"; };

@@ -1,0 +1,33 @@
+PCI: dwc: Handle Root Complex setup failures during resume
+
+Restore DBI write protection when iATU setup fails. Return the original
+error through the existing deinit path instead of training a link with
+incomplete address translation and reporting a successful resume.
+
+---
+diff --git a/drivers/pci/controller/dwc/pcie-designware-host.c b/drivers/pci/controller/dwc/pcie-designware-host.c
+--- a/drivers/pci/controller/dwc/pcie-designware-host.c
++++ b/drivers/pci/controller/dwc/pcie-designware-host.c
+@@ -1169,8 +1169,10 @@
+ 	 */
+ 	if (pp->bridge->child_ops == &dw_child_pcie_ops || pp->ecam_enabled) {
+ 		ret = dw_pcie_iatu_setup(pp);
+-		if (ret)
++		if (ret) {
++			dw_pcie_dbi_ro_wr_dis(pci);
+ 			return ret;
++		}
+ 	}
+ 
+ 	dw_pcie_writel_dbi(pci, PCI_BASE_ADDRESS_0, 0);
+@@ -1329,7 +1331,9 @@
+ 		}
+ 	}
+ 
+-	dw_pcie_setup_rc(&pci->pp);
++	ret = dw_pcie_setup_rc(&pci->pp);
++	if (ret)
++		goto err_deinit;
+ 
+ 	ret = dw_pcie_start_link(pci);
+ 	if (ret)

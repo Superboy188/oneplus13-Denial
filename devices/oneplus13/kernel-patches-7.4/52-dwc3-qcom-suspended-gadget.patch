@@ -1,0 +1,43 @@
+usb: dwc3: qcom: Leave an idle gadget suspended across system sleep
+
+When direct complete is vetoed by a child, dwc3_suspend_common() and
+qcom suspend already skip an idle gadget. Resuming the glue anyway
+can try to enable the master clock with the USB GDSC still off. On
+SM8750 the branch times out and system resume reports -EBUSY.
+
+Use the same eligibility as dwc3_pm_prepare() and also require that
+the glue is still suspended. Keep runtime PM in charge of powering up
+the domain on demand. Preserve host, pinctrl and active gadget paths.
+
+---
+diff --git a/drivers/usb/dwc3/dwc3-qcom.c b/drivers/usb/dwc3/dwc3-qcom.c
+--- a/drivers/usb/dwc3/dwc3-qcom.c
++++ b/drivers/usb/dwc3/dwc3-qcom.c
+@@ -14,6 +14,8 @@
+ #include <linux/interconnect.h>
+ #include <linux/platform_device.h>
+ #include <linux/phy/phy.h>
++#include <linux/pinctrl/devinfo.h>
++#include <linux/pm_runtime.h>
+ #include <linux/usb/of.h>
+ #include <linux/reset.h>
+ #include <linux/iopoll.h>
+@@ -794,6 +796,18 @@
+ 	bool wakeup = device_may_wakeup(dev);
+ 	int ret;
+ 
++	/* Children can prevent direct complete even when the gadget was
++	 * already runtime suspended. Its power domain can still be off,
++	 * so leave both the glue and core for the next runtime resume.
++	 * Match dwc3_pm_prepare(): no host or pinctrl state to restore.
++	 */
++	if (qcom->is_suspended && pm_runtime_suspended(dev) &&
++	    dwc->current_dr_role == DWC3_GCTL_PRTCAP_DEVICE &&
++	    !dev_pinctrl(dev)) {
++		qcom->pm_suspended = false;
++		return 0;
++	}
++
+ 	ret = dwc3_qcom_resume(qcom, wakeup);
+ 	if (ret)
+ 		return ret;

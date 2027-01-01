@@ -247,6 +247,12 @@ static int pmic_glink_send(struct qcom_battmgr *mgr, void *data, size_t len)
 	qcom_battmgr_callback(reply, sizeof(reply), &b);
 	assert(!b.op13_otg_ack && b.op13_otg_pending);
 	reply[3] = p;
+	for (int i = 9; i <= 10; ++i) {
+		reply[2] = 0x10000 + i;
+		qcom_battmgr_callback(reply, sizeof(reply), &b);
+		assert(!b.op13_otg_ack && b.op13_otg_pending);
+	}
+	reply[2] = r->hdr.opcode;
 	if (count == inject) {
 		switch (fault) {
 		case SEND: return -EIO;
@@ -326,6 +332,19 @@ int main(void)
 	struct pmic_glink_ucsi glink = {&b};
 	struct ucsi_connector con = {1,1,1,1,1,1,&glink};
 
+	for (int i = SEND; i <= REMOTE; ++i) {
+		unsigned int value = 123;
+		int expected = i == SEND ? -EIO : i == TIMEOUT ? -ETIMEDOUT : -EREMOTEIO;
+
+		reset();
+		b.lock = 1;
+		inject = 1;
+		fault = i;
+		assert(op13_otg_transfer(&b, OP13_OTG_GET, 17, &value) == expected);
+		assert(b.op13_otg_poisoned && value == 123);
+		assert(op13_otg_transfer(&b, OP13_OTG_GET, 17, &value) == -EHOSTDOWN);
+		assert(count == 1);
+	}
 	reset();
 	assert(POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID == 11 && (mask & BIT(11)));
 	assert(!(mask & (BIT(9) | BIT(10))));

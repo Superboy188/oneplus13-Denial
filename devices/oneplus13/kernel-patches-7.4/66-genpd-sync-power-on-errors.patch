@@ -1,0 +1,115 @@
+pmdomain: core: Propagate synchronous power-on failures
+
+Do not mark a domain ON after its provider or a parent failed to power on.
+Unwind parent subdomain references and skip device start/noirq callbacks on
+failure. Balance the suspend count so a subsequent retry remains possible.
+The void syscore API can only report the error; retain its existing ABI.
+Also dispatch the supplied thaw/restore callback instead of always resume.
+
+--- a/drivers/pmdomain/core.c
++++ b/drivers/pmdomain/core.c
+@@ -1581,13 +1581,14 @@
+  * transitions. The "noirq" callbacks may be executed asynchronously, thus in
+  * these cases the lock must be held.
+  */
+-static void genpd_sync_power_on(struct generic_pm_domain *genpd, bool use_lock,
+-				unsigned int depth)
++static int genpd_sync_power_on(struct generic_pm_domain *genpd, bool use_lock,
++			       unsigned int depth)
+ {
+ 	struct gpd_link *link;
++	int ret;
+ 
+ 	if (genpd_status_on_unlocked(genpd))
+-		return;
++		return 0;
+ 
+ 	list_for_each_entry(link, &genpd->child_links, child_node) {
+ 		genpd_sd_counter_inc(link->parent);
+@@ -1595,14 +1596,39 @@
+ 		if (use_lock)
+ 			genpd_lock_nested(link->parent, depth + 1);
+ 
+-		genpd_sync_power_on(link->parent, use_lock, depth + 1);
++		ret = genpd_sync_power_on(link->parent, use_lock, depth + 1);
+ 
+ 		if (use_lock)
+ 			genpd_unlock(link->parent);
+-	}
+-
+-	_genpd_power_on(genpd, false);
++
++		if (ret) {
++			genpd_sd_counter_dec(link->parent);
++			goto err;
++		}
++	}
++
++	ret = _genpd_power_on(genpd, false);
++	if (ret)
++		goto err;
++
+ 	genpd->status = GENPD_STATE_ON;
++	return 0;
++
++err:
++	list_for_each_entry_continue_reverse(link, &genpd->child_links,
++					    child_node) {
++		genpd_sd_counter_dec(link->parent);
++
++		if (use_lock)
++			genpd_lock_nested(link->parent, depth + 1);
++
++		genpd_sync_power_off(link->parent, use_lock, depth + 1);
++
++		if (use_lock)
++			genpd_unlock(link->parent);
++	}
++
++	return ret;
+ }
+ 
+ /**
+@@ -1728,9 +1754,11 @@
+ 		return resume_noirq(dev);
+ 
+ 	genpd_lock(genpd);
+-	genpd_sync_power_on(genpd, true, 0);
++	ret = genpd_sync_power_on(genpd, true, 0);
+ 	genpd->suspended_count--;
+ 	genpd_unlock(genpd);
++	if (ret)
++		return ret;
+ 
+ 	if (genpd->dev_ops.stop && genpd->dev_ops.start &&
+ 	    !pm_runtime_status_suspended(dev)) {
+@@ -1739,7 +1767,7 @@
+ 			return ret;
+ 	}
+ 
+-	return pm_generic_resume_noirq(dev);
++	return resume_noirq(dev);
+ }
+ 
+ /**
+@@ -1852,6 +1880,7 @@
+ {
+ 	struct generic_pm_domain *genpd;
+ 	bool use_lock;
++	int ret;
+ 
+ 	genpd = dev_to_genpd_safe(dev);
+ 	if (!genpd)
+@@ -1866,8 +1895,11 @@
+ 		genpd->suspended_count++;
+ 		genpd_sync_power_off(genpd, use_lock, 0);
+ 	} else {
+-		genpd_sync_power_on(genpd, use_lock, 0);
++		ret = genpd_sync_power_on(genpd, use_lock, 0);
+ 		genpd->suspended_count--;
++		if (ret)
++			pr_err_ratelimited("genpd: Failed to resume domain %s: %d\n",
++					   genpd->name, ret);
+ 	}
+ 
+ 	if (use_lock)

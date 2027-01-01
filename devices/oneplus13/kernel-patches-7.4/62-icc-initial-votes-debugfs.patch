@@ -1,0 +1,91 @@
+interconnect: Expose boot vote floors and global sync state in read-only debugfs
+
+Distinguish retained initialization constraints from consumer requests.
+Use the same ICC lock order as sync_state and read software state only.
+
+--- a/drivers/interconnect/core.c
++++ b/drivers/interconnect/core.c
+@@ -81,20 +81,42 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(icc_summary);
+ 
++/* Read-only software state. Does not vote or touch controller registers. */
++static int icc_initial_votes_show(struct seq_file *s, void *data)
++{
++	struct icc_provider *provider;
++	struct icc_node *n;
++
++	mutex_lock(&icc_lock);
++	mutex_lock(&icc_bw_lock);
++	seq_printf(s, "synced=%d expected_providers=%d\n",
++		   synced_state, providers_count);
++	seq_puts(s, "provider node init_avg init_peak avg peak (kB/s)\n");
++	list_for_each_entry(provider, &icc_providers, provider_list)
++		list_for_each_entry(n, &provider->nodes, node_list)
++			seq_printf(s, "%s %s %u %u %u %u\n",
++				   provider->dev ? dev_name(provider->dev) : "none", n->name,
++				   n->init_avg, n->init_peak, n->avg_bw, n->peak_bw);
++	mutex_unlock(&icc_bw_lock);
++	mutex_unlock(&icc_lock);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(icc_initial_votes);
++
+ static void icc_graph_show_link(struct seq_file *s, int level,
+ 				struct icc_node *n, struct icc_node *m)
+ {
+ 	seq_printf(s, "%s\"%d:%s\" -> \"%d:%s\"\n",
+-		   level == 2 ? "\t\t" : "\t",
++		   level == 2 ? "		" : "	",
+ 		   n->id, n->name, m->id, m->name);
+ }
+ 
+ static void icc_graph_show_node(struct seq_file *s, struct icc_node *n)
+ {
+-	seq_printf(s, "\t\t\"%d:%s\" [label=\"%d:%s",
++	seq_printf(s, "		\"%d:%s\" [label=\"%d:%s",
+ 		   n->id, n->name, n->id, n->name);
+-	seq_printf(s, "\n\t\t\t|avg_bw=%ukBps", n->avg_bw);
+-	seq_printf(s, "\n\t\t\t|peak_bw=%ukBps", n->peak_bw);
++	seq_printf(s, "\n			|avg_bw=%ukBps", n->avg_bw);
++	seq_printf(s, "\n			|peak_bw=%ukBps", n->peak_bw);
+ 	seq_puts(s, "\"]\n");
+ }
+ 
+@@ -105,15 +127,15 @@
+ 	int cluster_index = 0;
+ 	int i;
+ 
+-	seq_puts(s, "digraph {\n\trankdir = LR\n\tnode [shape = record]\n");
++	seq_puts(s, "digraph {\n	rankdir = LR\n	node [shape = record]\n");
+ 	mutex_lock(&icc_lock);
+ 
+ 	/* draw providers as cluster subgraphs */
+ 	cluster_index = 0;
+ 	list_for_each_entry(provider, &icc_providers, provider_list) {
+-		seq_printf(s, "\tsubgraph cluster_%d {\n", ++cluster_index);
++		seq_printf(s, "	subgraph cluster_%d {\n", ++cluster_index);
+ 		if (provider->dev)
+-			seq_printf(s, "\t\tlabel = \"%s\"\n",
++			seq_printf(s, "		label = \"%s\"\n",
+ 				   dev_name(provider->dev));
+ 
+ 		/* draw nodes */
+@@ -127,7 +149,7 @@
+ 					icc_graph_show_link(s, 2, n,
+ 							    n->links[i]);
+ 
+-		seq_puts(s, "\t}\n");
++		seq_puts(s, "	}\n");
+ 	}
+ 
+ 	/* draw external links */
+@@ -1294,6 +1316,8 @@
+ 	icc_debugfs_dir = debugfs_create_dir("interconnect", NULL);
+ 	debugfs_create_file("interconnect_summary", 0444,
+ 			    icc_debugfs_dir, NULL, &icc_summary_fops);
++	debugfs_create_file("initial_votes", 0444,
++			    icc_debugfs_dir, NULL, &icc_initial_votes_fops);
+ 	debugfs_create_file("interconnect_graph", 0444,
+ 			    icc_debugfs_dir, NULL, &icc_graph_fops);
+ 

@@ -9,6 +9,16 @@ obj=$work/obj
 dtb=$obj/arch/arm64/boot/dts/qcom/sm8750-oneplus-dodge
 python3 tools/oneplus13/check-wcn7860-peri.py "$src"
 python3 tools/oneplus13/check-wcd-mbhc.py "$src" --dtb "$dtb-combined.dtb"
+python3 tools/oneplus13/check-wcd-typec.py "$src"
+python3 tools/oneplus13/check-pcie-resume.py "$src"
+python3 tools/oneplus13/check-pcie-poweroff.py "$src"
+python3 tools/oneplus13/check-radio-pm.py "$src"
+python3 tools/oneplus13/check-gdsc-collapse.py "$src"
+python3 tools/oneplus13/check-genpd-sync.py "$src"
+python3 tools/oneplus13/check-bam-pm.py "$src"
+python3 tools/oneplus13/check-gpu-thermal.py "$src" "$dtb-combined.dtb" "$obj/.config"
+python3 tools/oneplus13/check-gunyah-wdt.py "$src"
+python3 tools/oneplus13/check-dwc3-l2.py "$src"
 grep -Fxq '7.4.0-oneplus13-port74' "$obj/include/config/kernel.release"
 while IFS= read -r option; do
     [[ $option == CONFIG_*=* ]] || continue
@@ -43,3 +53,18 @@ for check in cci display panel command-clock command-budget dpu dsi-batch fixed-
     python3 "tools/oneplus13/check-$check.py" --kernel-source "$src" --upstream-7-4 \
         --sanitize "${extra[@]}" --output "$work/check-$check.json"
 done
+
+# Persistent PM diagnostics must use real tracepoints, not ENOSYS stubs.
+grep -Fxq CONFIG_PSTORE_PM_CALLBACKS=y "$obj/.config"
+grep -Fxq CONFIG_TRACEPOINTS=y "$obj/.config"
+grep -Fxq CONFIG_TRACING=y "$obj/.config"
+grep -Fxq CONFIG_EVENT_TRACING=y "$obj/.config"
+
+python3 -B tools/oneplus13/check-s2idle-routing.py "$src" "$dtb-combined.dtb"
+python3 -B tools/oneplus13/check-rpmh-rsc.py "$src"
+python3 -B tools/oneplus13/check-usb-supply-names.py "$src" "$dtb-combined.dtb"
+python3 -B tools/oneplus13/check-llcc-island.py "$src"
+
+python3 -B tools/oneplus13/check-native55.py "$src"
+
+python3 -B tools/oneplus13/check-native56.py "$src" "$dtb-combined.dtb" "$obj/.config"

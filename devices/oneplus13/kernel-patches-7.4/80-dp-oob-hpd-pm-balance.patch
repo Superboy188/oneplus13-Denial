@@ -1,0 +1,60 @@
+Subject: [PATCH] drm: msm: dp: balance persistent OOB HPD runtime PM references
+
+Reference: yzddmr6/linux-sm8750 e87020348141086978e542fcd9661fbf4359e82a.
+Retain local USB roles and DP PHY error handling.
+
+--- a/drivers/gpu/drm/msm/dp/dp_display.c
++++ b/drivers/gpu/drm/msm/dp/dp_display.c
+@@ -422,10 +422,12 @@
+ 
+ 	guard(mutex)(&dp->plugged_lock);
+ 
+-	ret = pm_runtime_resume_and_get(&pdev->dev);
+-	if (ret) {
+-		DRM_ERROR("failed to pm_runtime_resume\n");
+-		return ret;
++	if (!dp->plugged) {
++		ret = pm_runtime_resume_and_get(&pdev->dev);
++		if (ret) {
++			DRM_ERROR("failed to pm_runtime_resume\n");
++			return ret;
++		}
+ 	}
+ 
+ 	msm_dp_aux_enable_xfers(dp->aux, true);
+@@ -433,7 +435,8 @@
+ 	ret = msm_dp_display_host_phy_init(dp);
+ 	if (ret < 0) {
+ 		msm_dp_aux_enable_xfers(dp->aux, false);
+-		pm_runtime_put_sync(&pdev->dev);
++		if (!dp->plugged)
++			pm_runtime_put_sync(&pdev->dev);
+ 		return ret;
+ 	}
+ 
+@@ -921,6 +924,7 @@
+ 	u8 dpcd[DP_RECEIVER_CAP_SIZE];
+ 	struct drm_dp_desc desc;
+ 	bool phy_deinit;
++	bool was_plugged;
+ 	int ret;
+ 
+ 	dp = to_dp_bridge(bridge)->msm_dp_display;
+@@ -934,6 +938,7 @@
+ 		return status;
+ 	}
+ 
++	was_plugged = priv->plugged;
+ 	ret = msm_dp_display_host_phy_init(priv);
+ 	if (ret < 0) {
+ 		pm_runtime_put_sync(&dp->pdev->dev);
+@@ -990,6 +995,9 @@
+ 
+ 		pm_runtime_put_sync(&dp->pdev->dev);
+ 	}
++
++	if (was_plugged)
++		pm_runtime_put_sync(&dp->pdev->dev);
+ 
+ 	return status;
+ }

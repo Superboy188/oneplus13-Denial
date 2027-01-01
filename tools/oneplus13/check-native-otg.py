@@ -41,6 +41,10 @@ def check(src):
                      if line.startswith('#define OP13_') and line.split()[1] in nt)
     io = batt[batt.index('static int op13_otg_supply_transport_healthy('):
               batt.index('#include "oneplus13-otg-native.h"')]
+    callback = extract(batt, 'static void qcom_battmgr_sm8350_callback(')
+    default = callback[callback.rindex('default:'):]
+    if 'return;' not in default.split('out_complete:')[0]:
+        raise ValueError('Unknown GLINK message can complete a battery request')
     harness = Path(__file__).with_name('test-native-otg.c').read_text()
     for label, code in {
         'CHECKED': extract((src / 'drivers/soc/qcom/pmic_glink.c').read_text(),

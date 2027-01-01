@@ -74,19 +74,23 @@ def main():
                   'int dpu_core_perf_crtc_check(', 'static int _dpu_core_perf_crtc_update_bus(']
     plane_source = ((args.patched_source or args.kernel_source)/'drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c').read_text()
     baseline_plane = original('drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c')
+    bw_signature = 'static u64 _dpu_plane_calc_bw('
+    old_bw = extract(baseline_plane, bw_signature)
     if args.upstream_7_4:
-        # The new caller has a const atomic state. No calculation may change.
-        baseline_plane = baseline_plane.replace("struct dpu_sw_pipe_cfg *pipe_cfg)",
-                                                "const struct dpu_sw_pipe_cfg *pipe_cfg)")
-    for signature in ['static u64 _dpu_plane_calc_bw(', 'static u64 _dpu_plane_calc_clk(']:
-        if extract(plane_source, signature) != extract(baseline_plane, signature):
-            raise ValueError('Original plane helpers must remain unchanged')
-    # The untouched kernel BW helper compares signed porch sums with u32.
-    # Limit the host-only -Wextra exception to that original helper; retain
-    # all diagnostics for the new wrapper, budget and integration functions.
-    functions = ('#pragma GCC diagnostic push\n#pragma GCC diagnostic ignored "-Wsign-compare"\n'+
-                 extract(plane_source, 'static u64 _dpu_plane_calc_bw(')+
-                 '\n#pragma GCC diagnostic pop\n')
+        old_bw = old_bw.replace('struct dpu_sw_pipe_cfg *pipe_cfg)',
+                                'const struct dpu_sw_pipe_cfg *pipe_cfg)')
+        if old_bw == extract(plane_source, bw_signature):
+            raise ValueError('Missing fractional plane votes')
+    else:
+        for signature in (bw_signature, 'static u64 _dpu_plane_calc_clk('):
+            if extract(plane_source, signature) != extract(baseline_plane, signature):
+                raise ValueError('Original plane helpers must remain unchanged')
+    # Only the pinned baseline has signed/unsigned porch comparisons.
+    functions = ('#pragma GCC diagnostic push\n#pragma GCC diagnostic ignored "-Wsign-compare"\n' +
+                 (old_bw.replace('_dpu_plane_calc_bw(', 'old_plane_bw(', 1)
+                  if args.upstream_7_4 else old_bw) + '\n#pragma GCC diagnostic pop\n')
+    if args.upstream_7_4:
+        functions += extract(plane_source, bw_signature) + '\n'
     functions += '\n'.join(extract(plane_source, s) for s in [
         'static u64 _dpu_plane_calc_clk(', 'int dpu_plane_calc_aa569_perf('])
     functions += '\n'+'\n'.join(extract(source, s) for s in signatures)
@@ -105,6 +109,7 @@ def main():
 #include <errno.h>
 typedef uint64_t u64;typedef uint32_t u32;
 #define U32_MAX UINT32_MAX
+#define U64_MAX UINT64_MAX
 #define EINVAL 22
 #define E2BIG 7
 #define ENODEV 19
@@ -160,7 +165,7 @@ static bool dpu_use_virtual_planes;
 #define PIPES_PER_STAGE 2
 #define DPU_DEBUG_PLANE(...) ((void)0)
 #define min(a,b) ((a)<(b)?(a):(b))
-/* Geometry fixture: no rotation, clipping or scaling. Execute the real split
+/* Geometry fixture: no rotation or clipping. Execute the real split
  * and budget code; this deliberately does not claim DRM geometry coverage. */
 static void drm_rect_fp_to_int(struct drm_rect*d,const struct drm_rect*s){*d=(struct drm_rect){s->x1>>16,s->y1>>16,s->x2>>16,s->y2>>16};}
 static void drm_rect_rotate(struct drm_rect*r,int w,int h,unsigned rot){(void)r;(void)w;(void)h;CHECK(rot==0);}
@@ -308,6 +313,9 @@ int main(void){
  return 0;
 }
 '''
+    if args.upstream_7_4:
+        functions += (Path(__file__).resolve().parents[2] / 'tests/dpu_fractional.c').read_text()
+        suffix = suffix.replace('int main(void){', 'int main(void){\n fractional_votes();')
     with tempfile.TemporaryDirectory(prefix='oneplus13-budget-') as tmp:
         c, exe = Path(tmp)/'budget.c', Path(tmp)/'budget.exe'
         c.write_text('#define ACTUAL_MDP_OPP '+str(max(rates))+'ULL\n'+prefix+functions+fixture+suffix)
@@ -324,7 +332,7 @@ int main(void){
               'overflow_peak_opp_zero_limit_rejected': 5,
               'fresh_enable_new_state_limits_checked': True, 'baseline_underbudget_rejected': True,
               'new_atomic_plane_geometry_checked': True,
-              'original_plane_math_unchanged': True,
+              'original_plane_math_unchanged': not args.upstream_7_4,
               'plane_source_sha256': hashlib.sha256(plane_source.encode()).hexdigest(),
               'nonoptin_legacy_modes_unchanged': 3, 'icc_error_positions': 2,
               'icc_per_path_average_ceiling': True, 'missing_icc_path_rejected': True,
@@ -335,6 +343,12 @@ int main(void){
                   fixed_two_mixer_clock_hz=355764706,full_width_old_budget_rejected=True,
                   actual_plane_split_executed=True,pipe_limit_rounding_boundaries=3417,
                   native_dtb_negative_controls=6,plane_geometry_fixture='NO_ROTATION_SCALING_OR_CLIPPING')
+    if args.upstream_7_4:
+        report.update(plane_geometry_fixture='NO_ROTATION_OR_CLIPPING',
+                      fractional_scale_vectors=10360, fractional_dual_pipe_bw=3628800000,
+                      fractional_spr_bw=5336470589, fractional_spr_clock_hz=533647059)
+        from verify import check_fractional_budget
+        check_fractional_budget(report)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2)+'\n')
 

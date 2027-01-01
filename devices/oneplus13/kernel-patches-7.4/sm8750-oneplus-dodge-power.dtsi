@@ -718,3 +718,241 @@
 };
 
 #undef DODGE_CPU_MAX_COOLING
+
+/*
+ * Keep the SoC's unrestricted passive map. A mapped hot trip uses the
+ * cooling device's upper state, which depends on the fused GPU speed bin.
+ */
+&{/thermal-zones/gpuss0-thermal} {
+	critical-action = "shutdown";
+	polling-delay-passive = <250>;
+
+	trips {
+		gpuss0-alert0 {
+			temperature = <95000>;
+		};
+
+		gpuss0_hot: gpuss0-hot {
+			temperature = <105000>;
+			hysteresis = <5000>;
+			type = "hot";
+		};
+
+		gpuss0-critical {
+			temperature = <115000>;
+		};
+	};
+
+	cooling-maps {
+		map1 {
+			trip = <&gpuss0_hot>;
+			cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/gpuss1-thermal} {
+	critical-action = "shutdown";
+	polling-delay-passive = <250>;
+
+	trips {
+		gpuss1-alert0 {
+			temperature = <95000>;
+		};
+
+		gpuss1_hot: gpuss1-hot {
+			temperature = <105000>;
+			hysteresis = <5000>;
+			type = "hot";
+		};
+
+		gpuss1-critical {
+			temperature = <115000>;
+		};
+	};
+
+	cooling-maps {
+		map1 {
+			trip = <&gpuss1_hot>;
+			cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/gpuss2-thermal} {
+	critical-action = "shutdown";
+	polling-delay-passive = <250>;
+
+	trips {
+		gpuss2-alert0 {
+			temperature = <95000>;
+		};
+
+		gpuss2_hot: gpuss2-hot {
+			temperature = <105000>;
+			hysteresis = <5000>;
+			type = "hot";
+		};
+
+		gpuss2-critical {
+			temperature = <115000>;
+		};
+	};
+
+	cooling-maps {
+		map1 {
+			trip = <&gpuss2_hot>;
+			cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/gpuss3-thermal} {
+	critical-action = "shutdown";
+	polling-delay-passive = <250>;
+
+	trips {
+		gpuss3-alert0 {
+			temperature = <95000>;
+		};
+
+		gpuss3_hot: gpuss3-hot {
+			temperature = <105000>;
+			hysteresis = <5000>;
+			type = "hot";
+		};
+
+		gpuss3-critical {
+			temperature = <115000>;
+		};
+	};
+
+	cooling-maps {
+		map1 {
+			trip = <&gpuss3_hot>;
+			cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/gpuss4-thermal} {
+	critical-action = "shutdown";
+	polling-delay-passive = <250>;
+
+	trips {
+		gpuss4-alert0 {
+			temperature = <95000>;
+		};
+
+		gpuss4_hot: gpuss4-hot {
+			temperature = <105000>;
+			hysteresis = <5000>;
+			type = "hot";
+		};
+
+		gpuss4-critical {
+			temperature = <115000>;
+		};
+	};
+
+	cooling-maps {
+		map1 {
+			trip = <&gpuss4_hot>;
+			cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/gpuss5-thermal} {
+	critical-action = "shutdown";
+	polling-delay-passive = <250>;
+
+	trips {
+		gpuss5-alert0 {
+			temperature = <95000>;
+		};
+
+		gpuss5_hot: gpuss5-hot {
+			temperature = <105000>;
+			hysteresis = <5000>;
+			type = "hot";
+		};
+
+		gpuss5-critical {
+			temperature = <115000>;
+		};
+	};
+
+	cooling-maps {
+		map1 {
+			trip = <&gpuss5_hot>;
+			cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/gpuss6-thermal} {
+	critical-action = "shutdown";
+	polling-delay-passive = <250>;
+
+	trips {
+		gpuss6-alert0 {
+			temperature = <95000>;
+		};
+
+		gpuss6_hot: gpuss6-hot {
+			temperature = <105000>;
+			hysteresis = <5000>;
+			type = "hot";
+		};
+
+		gpuss6-critical {
+			temperature = <115000>;
+		};
+	};
+
+	cooling-maps {
+		map1 {
+			trip = <&gpuss6_hot>;
+			cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/gpuss7-thermal} {
+	critical-action = "shutdown";
+	polling-delay-passive = <250>;
+
+	trips {
+		gpuss7-alert0 {
+			temperature = <95000>;
+		};
+
+		gpuss7_hot: gpuss7-hot {
+			temperature = <105000>;
+			hysteresis = <5000>;
+			type = "hot";
+		};
+
+		gpuss7-critical {
+			temperature = <115000>;
+		};
+	};
+
+	cooling-maps {
+		map1 {
+			trip = <&gpuss7_hot>;
+			cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+/* Supplied only in the local RAM image from this phone. */
+&remoteproc_soccp {
+	firmware-name = "qcom/sm8750/oneplus/dodge/soccp.mbn";
+	status = "okay";
+};
+
+&smp2p_soccp {
+	status = "okay";
+};

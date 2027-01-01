@@ -1,0 +1,172 @@
+drm/msm/dpu: Preserve fractional vertical downscaling in fetch votes
+
+Dividing the heights first makes a 3:2 downscale cost as little as
+1:1. Scale the byte rate before dividing, round both votes up and
+start pixel rate products in u64. Reject invalid blanking and
+unrepresentable pipe votes before the atomic budget is committed.
+
+For ordered DRM timings the back porch plus sync cannot exceed the
+blanking interval. Prefill only increases the vote when even the full
+blanking interval is shorter than the latency. Keep the existing
+prefill rounding and skip its division on the other paths.
+
+---
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+@@ -9,6 +9,8 @@
+ 
+ #include <linux/debugfs.h>
+ #include <linux/dma-buf.h>
++#include <linux/math64.h>
++#include <linux/overflow.h>
+ 
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_uapi.h>
+@@ -110,8 +112,8 @@
+  * @mode: Pointer to drm display mode
+  * @pipe_cfg: Pointer to pipe configuration
+  * Result: Updates calculated bandwidth in the plane state.
+- * BW Equation: src_w * src_h * bpp * fps * (v_total / v_dest)
+- * Prefill BW Equation: line src bytes * line_time
++ * BW Equation: src_w * bpp * fps * v_total * max(1, src_h / dst_h)
++ * Prefill scales the fetch rate by min_prefill_lines / vblank if needed.
+  */
+ static u64 _dpu_plane_calc_bw(const struct dpu_mdss_cfg *catalog,
+ 	const struct msm_format *fmt,
+@@ -119,40 +121,38 @@
+ 	const struct dpu_sw_pipe_cfg *pipe_cfg)
+ {
+ 	int src_width, src_height, dst_height, fps;
+-	u64 plane_pixel_rate, plane_bit_rate;
+-	u64 plane_prefill_bw;
+-	u64 plane_bw;
+-	u32 hw_latency_lines;
+-	u64 scale_factor;
+-	int vbp, vpw, vfp;
++	u32 hw_latency_lines = catalog->perf->min_prefill_lines;
++	u32 vblank = mode->vtotal - mode->vdisplay;
++	u64 plane_bw, product;
++	u32 remainder;
+ 
+ 	src_width = drm_rect_width(&pipe_cfg->src_rect);
+ 	src_height = drm_rect_height(&pipe_cfg->src_rect);
+ 	dst_height = drm_rect_height(&pipe_cfg->dst_rect);
+ 	fps = drm_mode_vrefresh(mode);
+-	vbp = mode->vtotal - mode->vsync_end;
+-	vpw = mode->vsync_end - mode->vsync_start;
+-	vfp = mode->vsync_start - mode->vdisplay;
+-	hw_latency_lines =  catalog->perf->min_prefill_lines;
+-	scale_factor = src_height > dst_height ?
+-		mult_frac(src_height, 1, dst_height) : 1;
+-
+-	plane_pixel_rate = src_width * mode->vtotal * fps;
+-	plane_bit_rate = plane_pixel_rate * fmt->bpp;
+-
+-	plane_bw = plane_bit_rate * scale_factor;
+-
+-	plane_prefill_bw = plane_bw * hw_latency_lines;
+-
+-	if ((vbp+vpw) > hw_latency_lines)
+-		do_div(plane_prefill_bw, (vbp+vpw));
+-	else if ((vbp+vpw+vfp) < hw_latency_lines)
+-		do_div(plane_prefill_bw, (vbp+vpw+vfp));
+-	else
+-		do_div(plane_prefill_bw, hw_latency_lines);
+-
+-
+-	return max(plane_bw, plane_prefill_bw);
++
++	plane_bw = (u64)src_width * mode->vtotal * fps;
++	if (check_mul_overflow(plane_bw, fmt->bpp, &plane_bw))
++		return U64_MAX;
++
++	/* Apply the entire ratio to the byte rate before rounding. */
++	if (src_height > dst_height) {
++		if (!dst_height || check_mul_overflow(plane_bw, src_height, &product))
++			return U64_MAX;
++		plane_bw = div_u64_rem(product, dst_height, &remainder);
++		plane_bw += remainder != 0;
++	}
++
++	/*
++	 * Prefill can only exceed the steady rate when all of vblank
++	 * is shorter than the latency. In that case use all blank lines.
++	 */
++	if (vblank >= hw_latency_lines)
++		return plane_bw;
++	if (!vblank || check_mul_overflow(plane_bw, hw_latency_lines, &product))
++		return U64_MAX;
++
++	return div_u64(product, vblank);
+ }
+ 
+ /**
+@@ -160,25 +160,27 @@
+  * @mode: Pointer to drm display mode
+  * @pipe_cfg: Pointer to pipe configuration
+  * Result: Updates calculated clock in the plane state.
+- * Clock equation: dst_w * v_total * fps * (src_h / dst_h)
++ * Clock equation: dst_w * v_total * fps * max(1, src_h / dst_h)
+  */
+ static u64 _dpu_plane_calc_clk(const struct drm_display_mode *mode,
+ 		const struct dpu_sw_pipe_cfg *pipe_cfg)
+ {
+ 	int dst_width, src_height, dst_height, fps;
+ 	u64 plane_clk;
++	u32 remainder;
+ 
+ 	src_height = drm_rect_height(&pipe_cfg->src_rect);
+ 	dst_width = drm_rect_width(&pipe_cfg->dst_rect);
+ 	dst_height = drm_rect_height(&pipe_cfg->dst_rect);
+ 	fps = drm_mode_vrefresh(mode);
+ 
+-	plane_clk =
+-		dst_width * mode->vtotal * fps;
++	plane_clk = (u64)dst_width * mode->vtotal * fps;
+ 
+ 	if (src_height > dst_height) {
+-		plane_clk *= src_height;
+-		do_div(plane_clk, dst_height);
++		if (!dst_height || check_mul_overflow(plane_clk, src_height, &plane_clk))
++			return U64_MAX;
++		plane_clk = div_u64_rem(plane_clk, dst_height, &remainder);
++		plane_clk += remainder != 0;
+ 	}
+ 
+ 	return plane_clk;
+@@ -194,7 +196,7 @@
+ 	struct dpu_plane *pdpu = to_dpu_plane(state->plane);
+ 	const struct dpu_plane_state *pstate = to_dpu_plane_state(state);
+ 	const struct msm_format *fmt;
+-	u64 total = 0, maximum = 0;
++	u64 total = 0, maximum = 0, pipe_bw, pipe_clk;
+ 	int i;
+ 
+ 	if (!state->fb || !state->visible)
+@@ -210,8 +212,12 @@
+ 		    drm_rect_width(&cfg->dst_rect) <= 0 ||
+ 		    drm_rect_height(&cfg->dst_rect) <= 0)
+ 			return -EINVAL;
+-		total += _dpu_plane_calc_bw(pdpu->catalog, fmt, mode, cfg);
+-		maximum = max(maximum, _dpu_plane_calc_clk(mode, cfg));
++		pipe_bw = _dpu_plane_calc_bw(pdpu->catalog, fmt, mode, cfg);
++		pipe_clk = _dpu_plane_calc_clk(mode, cfg);
++		if (pipe_bw == U64_MAX || pipe_clk == U64_MAX ||
++		    check_add_overflow(total, pipe_bw, &total))
++			return -EOVERFLOW;
++		maximum = max(maximum, pipe_clk);
+ 	}
+ 	if (!total || !maximum)
+ 		return -EINVAL;
+@@ -835,6 +841,10 @@
+ 		if (ret)
+ 			return ret;
+ 	}
++
++	/* A nonzero prefill requirement needs a blanking interval. */
++	if (pdpu->catalog->perf->min_prefill_lines && mode->vtotal <= mode->vdisplay)
++		return -EINVAL;
+ 
+ 	/* max clk check */
+ 	if (_dpu_plane_calc_clk(mode, pipe_cfg) > kms->perf.max_core_clk_rate) {

@@ -1,0 +1,157 @@
+wifi: ath12k: Propagate MHI errors during WoWLAN transitions
+
+Report failed MHI transitions to WoWLAN instead of treating every PCI
+transition as successful. Restore CE and data interrupts before asking
+firmware to wake on -EBUSY, which precedes the M3 request.
+
+On a failed M3 transition the transport may be unusable. Abort suspend
+and use the existing recovery worker instead of sending more commands.
+Avoid disabling CE interrupts twice during recovery. Keep the existing
+mac80211 resume error handling.
+
+---
+diff --git a/drivers/net/wireless/ath/ath12k/core.h b/drivers/net/wireless/ath/ath12k/core.h
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -1275,6 +1275,17 @@
+ int ath12k_core_check_dt(struct ath12k_base *ath12k);
+ int ath12k_core_check_smbios(struct ath12k_base *ab);
+ void ath12k_core_halt(struct ath12k *ar);
++
++static inline void ath12k_core_schedule_recovery(struct ath12k_base *ab)
++{
++	if (test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags))
++		return;
++
++	set_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
++	set_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags);
++	queue_work(ab->workqueue_aux, &ab->reset_work);
++}
++
+ int ath12k_core_resume_early(struct ath12k_base *ab);
+ int ath12k_core_resume(struct ath12k_base *ab);
+ int ath12k_core_suspend(struct ath12k_base *ab);
+diff --git a/drivers/net/wireless/ath/ath12k/mhi.c b/drivers/net/wireless/ath/ath12k/mhi.c
+--- a/drivers/net/wireless/ath/ath12k/mhi.c
++++ b/drivers/net/wireless/ath/ath12k/mhi.c
+@@ -155,11 +155,7 @@
+ 			break;
+ 		}
+ 
+-		if (!(test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags))) {
+-			set_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+-			set_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags);
+-			queue_work(ab->workqueue_aux, &ab->reset_work);
+-		}
++		ath12k_core_schedule_recovery(ab);
+ 		break;
+ 	default:
+ 		break;
+@@ -513,14 +509,14 @@
+ 	ath12k_mhi_set_state(ab_pci, ATH12K_MHI_DEINIT);
+ }
+ 
+-void ath12k_mhi_suspend(struct ath12k_pci *ab_pci)
+-{
+-	ath12k_mhi_set_state(ab_pci, ATH12K_MHI_SUSPEND);
+-}
+-
+-void ath12k_mhi_resume(struct ath12k_pci *ab_pci)
+-{
+-	ath12k_mhi_set_state(ab_pci, ATH12K_MHI_RESUME);
++int ath12k_mhi_suspend(struct ath12k_pci *ab_pci)
++{
++	return ath12k_mhi_set_state(ab_pci, ATH12K_MHI_SUSPEND);
++}
++
++int ath12k_mhi_resume(struct ath12k_pci *ab_pci)
++{
++	return ath12k_mhi_set_state(ab_pci, ATH12K_MHI_RESUME);
+ }
+ 
+ void ath12k_mhi_coredump(struct mhi_controller *mhi_ctrl, bool in_panic)
+diff --git a/drivers/net/wireless/ath/ath12k/mhi.h b/drivers/net/wireless/ath/ath12k/mhi.h
+--- a/drivers/net/wireless/ath/ath12k/mhi.h
++++ b/drivers/net/wireless/ath/ath12k/mhi.h
+@@ -38,7 +38,7 @@
+ void ath12k_mhi_set_mhictrl_reset(struct ath12k_base *ab);
+ void ath12k_mhi_clear_vector(struct ath12k_base *ab);
+ 
+-void ath12k_mhi_suspend(struct ath12k_pci *ar_pci);
+-void ath12k_mhi_resume(struct ath12k_pci *ar_pci);
++int ath12k_mhi_suspend(struct ath12k_pci *ar_pci);
++int ath12k_mhi_resume(struct ath12k_pci *ar_pci);
+ void ath12k_mhi_coredump(struct mhi_controller *mhi_ctrl, bool in_panic);
+ #endif
+diff --git a/drivers/net/wireless/ath/ath12k/pci.c b/drivers/net/wireless/ath/ath12k/pci.c
+--- a/drivers/net/wireless/ath/ath12k/pci.c
++++ b/drivers/net/wireless/ath/ath12k/pci.c
+@@ -1095,7 +1095,9 @@
+ 
+ void ath12k_pci_hif_ce_irq_disable(struct ath12k_base *ab)
+ {
+-	ath12k_pci_ce_irq_disable_sync(ab);
++	/* WoW may have masked CE interrupts before recovery started. */
++	if (test_bit(ATH12K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags))
++		ath12k_pci_ce_irq_disable_sync(ab);
+ }
+ 
+ void ath12k_pci_ext_irq_enable(struct ath12k_base *ab)
+@@ -1127,20 +1129,12 @@
+ 
+ int ath12k_pci_hif_suspend(struct ath12k_base *ab)
+ {
+-	struct ath12k_pci *ar_pci = ath12k_pci_priv(ab);
+-
+-	ath12k_mhi_suspend(ar_pci);
+-
+-	return 0;
++	return ath12k_mhi_suspend(ath12k_pci_priv(ab));
+ }
+ 
+ int ath12k_pci_hif_resume(struct ath12k_base *ab)
+ {
+-	struct ath12k_pci *ar_pci = ath12k_pci_priv(ab);
+-
+-	ath12k_mhi_resume(ar_pci);
+-
+-	return 0;
++	return ath12k_mhi_resume(ath12k_pci_priv(ab));
+ }
+ 
+ void ath12k_pci_stop(struct ath12k_base *ab)
+diff --git a/drivers/net/wireless/ath/ath12k/wow.c b/drivers/net/wireless/ath/ath12k/wow.c
+--- a/drivers/net/wireless/ath/ath12k/wow.c
++++ b/drivers/net/wireless/ath/ath12k/wow.c
+@@ -921,13 +921,27 @@
+ 	ret = ath12k_hif_suspend(ar->ab);
+ 	if (ret) {
+ 		ath12k_warn(ar->ab, "failed to suspend hif: %d\n", ret);
+-		goto wakeup;
++		/* Only -EBUSY guarantees MHI did not attempt M3. On a
++		 * transport error even the firmware wakeup command is unsafe.
++		 */
++		if (ret != -EBUSY) {
++			ath12k_core_schedule_recovery(ar->ab);
++			return ret;
++		}
++
++		ath12k_hif_ce_irq_enable(ar->ab);
++		ath12k_hif_irq_enable(ar->ab);
++		ret = ath12k_wow_wakeup(ar);
++		if (ret) {
++			ath12k_core_schedule_recovery(ar->ab);
++			return ret;
++		}
++		/* Ask mac80211 to fall back to disconnecting. */
++		ret = -EBUSY;
++		goto cleanup;
+ 	}
+ 
+ 	goto exit;
+-
+-wakeup:
+-	ath12k_wow_wakeup(ar);
+ 
+ cleanup:
+ 	ath12k_wow_cleanup(ar);

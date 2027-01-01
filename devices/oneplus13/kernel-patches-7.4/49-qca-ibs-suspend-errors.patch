@@ -1,0 +1,105 @@
+Bluetooth: hci_qca: Reject incomplete IBS sleep handshakes
+
+A zero-byte serdev write does not put the controller to sleep. Keep TX
+awake and rearm its idle timer if the write failed or made no progress.
+When a WAKE_ACK is outstanding, return busy before cancelling wake
+work so the queued packets can drain once the ACK arrives.
+
+Drop the clock vote under the IBS lock only after sending SLEEP, and
+propagate an interrupted RX wait instead of reporting success.
+
+---
+diff --git a/drivers/bluetooth/hci_qca.c b/drivers/bluetooth/hci_qca.c
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -2861,21 +2861,26 @@
+ 	u8 cmd;
+ 	unsigned long wait_timeout = 0;
+ 
++	/* A controller using ROM firmware or powered off outside SSR
++	 * has no IBS handshake to complete.
++	 */
++	if (test_bit(QCA_ROM_FW, &qca->flags) ||
++	    (test_bit(QCA_BT_OFF, &qca->flags) &&
++	     !test_bit(QCA_SSR_TRIGGERED, &qca->flags))) {
++		set_bit(QCA_SUSPENDING, &qca->flags);
++		return 0;
++	}
++
++	/* Serialize with qca_enqueue(). Leave the wake work and retransmit
++	 * timer intact so WAKE_ACK can still drain tx_wait_q.
++	 */
++	spin_lock_irqsave(&qca->hci_ibs_lock, flags);
++	if (qca->tx_ibs_state == HCI_IBS_TX_WAKING) {
++		spin_unlock_irqrestore(&qca->hci_ibs_lock, flags);
++		return -EBUSY;
++	}
+ 	set_bit(QCA_SUSPENDING, &qca->flags);
+-
+-	/* if BT SoC is running with default firmware then it does not
+-	 * support in-band sleep
+-	 */
+-	if (test_bit(QCA_ROM_FW, &qca->flags))
+-		return 0;
+-
+-	/* During SSR after memory dump collection, controller will be
+-	 * powered off and then powered on.If controller is powered off
+-	 * during SSR then we should wait until SSR is completed.
+-	 */
+-	if (test_bit(QCA_BT_OFF, &qca->flags) &&
+-	    !test_bit(QCA_SSR_TRIGGERED, &qca->flags))
+-		return 0;
++	spin_unlock_irqrestore(&qca->hci_ibs_lock, flags);
+ 
+ 	if (test_bit(QCA_IBS_DISABLED, &qca->flags) ||
+ 	    test_bit(QCA_SSR_TRIGGERED, &qca->flags)) {
+@@ -2904,9 +2909,6 @@
+ 				 flags, SINGLE_DEPTH_NESTING);
+ 
+ 	switch (qca->tx_ibs_state) {
+-	case HCI_IBS_TX_WAKING:
+-		timer_delete(&qca->wake_retrans_timer);
+-		fallthrough;
+ 	case HCI_IBS_TX_AWAKE:
+ 		timer_delete(&qca->tx_idle_timer);
+ 
+@@ -2914,8 +2916,13 @@
+ 		cmd = HCI_IBS_SLEEP_IND;
+ 		ret = serdev_device_write_buf(hu->serdev, &cmd, sizeof(cmd));
+ 
+-		if (ret < 0) {
+-			BT_ERR("Failed to send SLEEP to device");
++		if (ret != sizeof(cmd)) {
++			/* The controller is still awake. Restore normal idle handling. */
++			mod_timer(&qca->tx_idle_timer,
++				  jiffies + msecs_to_jiffies(qca->tx_idle_delay));
++			if (ret >= 0)
++				ret = -EIO;
++			bt_dev_err(hu->hdev, "Failed to send SLEEP: %d", ret);
+ 			break;
+ 		}
+ 
+@@ -2941,17 +2948,20 @@
+ 	if (tx_pending) {
+ 		serdev_device_wait_until_sent(hu->serdev,
+ 					      CMD_TRANS_TIMEOUT);
++		spin_lock_irqsave(&qca->hci_ibs_lock, flags);
+ 		serial_clock_vote(HCI_IBS_TX_VOTE_CLOCK_OFF, hu);
++		spin_unlock_irqrestore(&qca->hci_ibs_lock, flags);
+ 	}
+ 
+ 	/* Wait for HCI_IBS_SLEEP_IND sent by device to indicate its Tx is going
+ 	 * to sleep, so that the packet does not wake the system later.
+ 	 */
+ 	ret = wait_event_interruptible_timeout(qca->suspend_wait_q,
+-			qca->rx_ibs_state == HCI_IBS_RX_ASLEEP,
++			READ_ONCE(qca->rx_ibs_state) == HCI_IBS_RX_ASLEEP,
+ 			IBS_BTSOC_TX_IDLE_TIMEOUT);
+-	if (ret == 0) {
+-		ret = -ETIMEDOUT;
++	if (ret <= 0) {
++		if (!ret)
++			ret = -ETIMEDOUT;
+ 		goto error;
+ 	}
+ 

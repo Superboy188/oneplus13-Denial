@@ -1,0 +1,30 @@
+rpmhpd: temporary Dodge MXC level384 sleep control for experiment 51
+
+User-approved single-variable diagnostic. ACTIVE/WAKE and other rails stay
+on the existing paths. Unknown cmd-db maps fail before issuing a vote.
+Remove this patch after the control; it is not a final power policy.
+
+--- a/drivers/pmdomain/qcom/rpmhpd.c
++++ b/drivers/pmdomain/qcom/rpmhpd.c
+@@ -1033,9 +1033,21 @@
+ 	 * the pair. Only real non-AO consumers should hold MXC during sleep.
+ 	 */
+ 	if ((pd == &mxc || pd == &mxc_ao) && rpmhpd_is_dodge()) {
++		unsigned int i;
++
+ 		this_active_corner = pd->level_count - 1;
+ 		if (!pd->state_synced)
+ 			this_sleep_corner = 0;
++		/* #51 diagnostic only: stock MXC sleep floor, not a power policy. */
++		for (i = 0; i < pd->level_count; i++)
++			if (pd->level[i] == RPMH_REGULATOR_LEVEL_TURBO)
++				break;
++		/* Refuse an unknown cmd-db mapping before sending any vote. */
++		if (i == pd->level_count)
++			return -EINVAL;
++		this_sleep_corner = max(this_sleep_corner, i);
++		dev_info_once(pd->dev, "MXC #51 sleep floor level %u corner %u\n",
++			      RPMH_REGULATOR_LEVEL_TURBO, i);
+ 	}
+ 
+ 	active_corner = max(this_active_corner, peer_active_corner);

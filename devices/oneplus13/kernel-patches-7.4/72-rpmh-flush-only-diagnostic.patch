@@ -1,0 +1,250 @@
+rpmh: opt-in one-suspend flush-only veto and vote trace (root only)
+--- a/drivers/soc/qcom/rpmh-internal.h
++++ b/drivers/soc/qcom/rpmh-internal.h
+@@ -82,6 +82,8 @@
+ 	struct list_head cache;
+ 	spinlock_t cache_lock;
+ 	bool dirty;
++	unsigned int diagnostic_seq;
++	int diagnostic_result;
+ 	struct list_head batch_cache;
+ };
+ 
+@@ -155,5 +157,6 @@
+ 
+ void rpmh_tx_done(const struct tcs_request *msg, int error);
+ int rpmh_flush(struct rpmh_ctrlr *ctrlr);
++unsigned int rpmh_rsc_diagnostic_seq(void);
+ 
+ #endif /* __RPM_INTERNAL_H__ */
+--- a/drivers/soc/qcom/rpmh-rsc.c
++++ b/drivers/soc/qcom/rpmh-rsc.c
+@@ -27,6 +27,7 @@
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+ #include <linux/wait.h>
++#include <linux/suspend.h>
+ 
+ #include <clocksource/arm_arch_timer.h>
+ #include <soc/qcom/cmd-db.h>
+@@ -38,6 +39,36 @@
+ #define CREATE_TRACE_POINTS
+ #include "trace-rpmh.h"
+ 
++
++/* Root-only, consumed at prepare; retain the veto through every idle retry. */
++static bool flush_only_once;
++static bool flush_only_active;
++static unsigned int flush_only_sequence;
++module_param(flush_only_once, bool, 0600);
++MODULE_PARM_DESC(flush_only_once, "Flush sleep/wake TCS then veto genpd off for one suspend");
++module_param(flush_only_active, bool, 0400);
++
++unsigned int rpmh_rsc_diagnostic_seq(void)
++{
++	return READ_ONCE(flush_only_active) ? READ_ONCE(flush_only_sequence) : 0;
++}
++
++static int rpmh_diagnostic_pm(struct notifier_block *nb, unsigned long action,
++			      void *unused)
++{
++	if (action == PM_SUSPEND_PREPARE && xchg(&flush_only_once, false)) {
++		if (!++flush_only_sequence)
++			flush_only_sequence++;
++		WRITE_ONCE(flush_only_active, true);
++	} else if (action == PM_POST_SUSPEND) {
++		WRITE_ONCE(flush_only_active, false);
++	}
++	return NOTIFY_OK;
++}
++
++static struct notifier_block rpmh_diagnostic_nb = {
++	.notifier_call = rpmh_diagnostic_pm,
++};
+ 
+ #define RSC_DRV_ID			0
+ 
+@@ -819,7 +850,7 @@
+ {
+ 	struct tcs_group *tcs;
+ 	int tcs_id = 0, cmd_id = 0;
+-	int ret;
++	int ret, i;
+ 
+ 	tcs = get_tcs_for_msg(drv, msg);
+ 	if (IS_ERR(tcs))
+@@ -829,6 +860,11 @@
+ 	ret = find_slots(tcs, msg, &tcs_id, &cmd_id);
+ 	if (!ret)
+ 		__tcs_buffer_write(drv, tcs_id, cmd_id, msg);
++	if (trace_rpmh_ctrl_command_enabled()) {
++		for (i = 0; i < msg->num_cmds; i++)
++			trace_rpmh_ctrl_command(drv->name, msg->state, msg->cmds[i].addr,
++						msg->cmds[i].data, msg->cmds[i].wait, ret);
++	}
+ 
+ 	return ret;
+ }
+@@ -1015,10 +1051,21 @@
+ {
+ 	struct rsc_drv *drv = container_of(nfb, struct rsc_drv, genpd_nb);
+ 
+-	/* We don't need to lock as genpd on/off are serialized */
+-	if ((action == GENPD_NOTIFY_PRE_OFF) &&
+-	    (rpmh_rsc_ctrlr_is_busy(drv) || rpmh_flush(&drv->client)))
+-		return NOTIFY_BAD;
++	int ret;
++	unsigned int diagnostic;
++
++	/* We don't need to lock as genpd on/off are serialized. */
++	if (action == GENPD_NOTIFY_PRE_OFF) {
++		if (rpmh_rsc_ctrlr_is_busy(drv))
++			return NOTIFY_BAD;
++		ret = rpmh_flush(&drv->client);
++		diagnostic = rpmh_rsc_diagnostic_seq();
++		if (diagnostic)
++			trace_rpmh_flush_gate(drv->name, diagnostic, ret,
++					      system_state == SYSTEM_SUSPEND);
++		if (ret || diagnostic)
++			return NOTIFY_BAD;
++	}
+ 
+ 	return NOTIFY_OK;
+ }
+@@ -1242,7 +1289,15 @@
+ 
+ static int __init rpmh_driver_init(void)
+ {
+-	return platform_driver_register(&rpmh_driver);
++	int ret;
++
++	ret = register_pm_notifier(&rpmh_diagnostic_nb);
++	if (ret)
++		return ret;
++	ret = platform_driver_register(&rpmh_driver);
++	if (ret)
++		unregister_pm_notifier(&rpmh_diagnostic_nb);
++	return ret;
+ }
+ core_initcall(rpmh_driver_init);
+ 
+--- a/drivers/soc/qcom/rpmh.c
++++ b/drivers/soc/qcom/rpmh.c
+@@ -491,6 +491,7 @@
+ int rpmh_flush(struct rpmh_ctrlr *ctrlr)
+ {
+ 	struct cache_req *p;
++	unsigned int diagnostic;
+ 	int ret = 0;
+ 
+ 	trace_rpmh_flush_result(ctrlr_to_drv(ctrlr)->name, 0, true,
+@@ -506,6 +507,23 @@
+ 		trace_rpmh_flush_result(ctrlr_to_drv(ctrlr)->name, -EBUSY, false,
+ 					system_state == SYSTEM_SUSPEND);
+ 		return -EBUSY;
++	}
++
++	diagnostic = system_state == SYSTEM_SUSPEND ? rpmh_rsc_diagnostic_seq() : 0;
++	if (diagnostic && ctrlr->diagnostic_seq != diagnostic) {
++		ctrlr->diagnostic_seq = diagnostic;
++		ctrlr->diagnostic_result = 0;
++		ctrlr->dirty = true;
++	} else if (diagnostic && ctrlr->diagnostic_result) {
++		ret = ctrlr->diagnostic_result;
++		goto exit;
++	}
++
++	if (trace_rpmh_cache_entry_enabled()) {
++		list_for_each_entry(p, &ctrlr->cache, list)
++			trace_rpmh_cache_entry(ctrlr_to_drv(ctrlr)->name, p->addr,
++					       p->sleep_val, p->wake_val,
++					       is_req_valid(p), ctrlr->dirty);
+ 	}
+ 
+ 	if (!ctrlr->dirty) {
+@@ -544,6 +562,8 @@
+ write_next_wakeup:
+ 	rpmh_rsc_write_next_wakeup(ctrlr_to_drv(ctrlr));
+ exit:
++	if (diagnostic)
++		ctrlr->diagnostic_result = ret;
+ 	spin_unlock(&ctrlr->cache_lock);
+ 	trace_rpmh_flush_result(ctrlr_to_drv(ctrlr)->name, ret, false,
+ 				system_state == SYSTEM_SUSPEND);
+--- a/drivers/soc/qcom/trace-rpmh.h
++++ b/drivers/soc/qcom/trace-rpmh.h
+@@ -11,6 +11,74 @@
+ 
+ #include <linux/tracepoint.h>
+ #include "rpmh-internal.h"
++
++
++TRACE_EVENT(rpmh_cache_entry,
++	TP_PROTO(const char *name, u32 addr, u32 sleep, u32 wake, bool valid, bool dirty),
++	TP_ARGS(name, addr, sleep, wake, valid, dirty),
++	TP_STRUCT__entry(
++		__string(name, name)
++		__field(u32, addr)
++		__field(u32, sleep)
++		__field(u32, wake)
++		__field(bool, valid)
++		__field(bool, dirty)
++	),
++	TP_fast_assign(
++		__assign_str(name);
++		__entry->addr = addr;
++		__entry->sleep = sleep;
++		__entry->wake = wake;
++		__entry->valid = valid;
++		__entry->dirty = dirty;
++	),
++	TP_printk("%s addr=%#x sleep=%#x wake=%#x valid=%u dirty=%u",
++		__get_str(name), __entry->addr, __entry->sleep, __entry->wake,
++		__entry->valid, __entry->dirty)
++);
++
++TRACE_EVENT(rpmh_ctrl_command,
++	TP_PROTO(const char *name, u32 state, u32 addr, u32 data, bool wait, int ret),
++	TP_ARGS(name, state, addr, data, wait, ret),
++	TP_STRUCT__entry(
++		__string(name, name)
++		__field(u32, state)
++		__field(u32, addr)
++		__field(u32, data)
++		__field(bool, wait)
++		__field(int, ret)
++	),
++	TP_fast_assign(
++		__assign_str(name);
++		__entry->state = state;
++			__entry->addr = addr;
++		__entry->data = data;
++		__entry->wait = wait;
++		__entry->ret = ret;
++	),
++	TP_printk("%s state=%u addr=%#x data=%#x wait=%u ret=%d",
++		__get_str(name), __entry->state, __entry->addr, __entry->data,
++		__entry->wait, __entry->ret)
++);
++
++TRACE_EVENT(rpmh_flush_gate,
++	TP_PROTO(const char *name, unsigned int sequence, int ret, bool frozen),
++	TP_ARGS(name, sequence, ret, frozen),
++	TP_STRUCT__entry(
++		__string(name, name)
++		__field(unsigned int, sequence)
++		__field(int, ret)
++		__field(bool, frozen)
++	),
++	TP_fast_assign(
++		__assign_str(name);
++		__entry->sequence = sequence;
++		__entry->ret = ret;
++		__entry->frozen = frozen;
++	),
++	TP_printk("%s sequence=%u ret=%d frozen=%u veto=1",
++		__get_str(name), __entry->sequence, __entry->ret, __entry->frozen)
++);
+ 
+ TRACE_EVENT(rpmh_flush_result,
+ 	TP_PROTO(const char *name, int ret, bool begin, bool suspended),

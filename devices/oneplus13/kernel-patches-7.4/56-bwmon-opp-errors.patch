@@ -1,0 +1,33 @@
+soc: qcom: icc-bwmon: Do not cache failed interconnect requests
+
+Do not suppress the next request as a duplicate when a bandwidth change
+failed. Invalidate the cache as the OPP change may have partially completed.
+This does not add a polling timer or alter the normal thresholds.
+
+--- a/drivers/soc/qcom/icc-bwmon.c
++++ b/drivers/soc/qcom/icc-bwmon.c
+@@ -648,6 +648,7 @@
+ 	unsigned int irq_enable = 0;
+ 	struct dev_pm_opp *opp, *target_opp;
+ 	unsigned int bw_kbps, up_kbps, down_kbps, meas_kbps;
++	int ret;
+ 
+ 	bw_kbps = bwmon->target_kbps;
+ 	meas_kbps = bwmon->target_kbps;
+@@ -689,8 +690,14 @@
+ 	if (bwmon->target_kbps == bwmon->current_kbps)
+ 		goto out;
+ 
+-	dev_pm_opp_set_opp(bwmon->dev, target_opp);
+-	bwmon->current_kbps = bwmon->target_kbps;
++	ret = dev_pm_opp_set_opp(bwmon->dev, target_opp);
++	if (ret) {
++		dev_err_ratelimited(bwmon->dev, "failed to vote for %u kB/s: %d\n",
++				    bwmon->target_kbps, ret);
++		bwmon->current_kbps = 0;
++	} else {
++		bwmon->current_kbps = bwmon->target_kbps;
++	}
+ 
+ out:
+ 	dev_pm_opp_put(target_opp);

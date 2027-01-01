@@ -1,0 +1,53 @@
+wifi: ath12k: Skip restart wait after resume power-up failure
+
+The PM core still calls resume after a failed resume_early callback.
+Preserve the power-up error instead of timing out after another 20s.
+Clear it in the next suspend, even if the late phase gets skipped.
+
+---
+diff --git a/drivers/net/wireless/ath/ath12k/core.c b/drivers/net/wireless/ath/ath12k/core.c
+--- a/drivers/net/wireless/ath/ath12k/core.c
++++ b/drivers/net/wireless/ath/ath12k/core.c
+@@ -179,6 +179,8 @@
+ 		wiphy_unlock(ath12k_ar_to_hw(ar)->wiphy);
+ 	}
+ 
++	ab->resume_error = 0;
++
+ 	/* PM framework skips suspend_late/resume_early callbacks
+ 	 * if other devices report errors in their suspend callbacks.
+ 	 * However ath12k_core_resume() would still be called because
+@@ -225,8 +227,10 @@
+ 
+ 	reinit_completion(&ab->restart_completed);
+ 	ret = ath12k_hif_power_up(ab);
+-	if (ret)
++	if (ret) {
++		ab->resume_error = ret;
+ 		ath12k_warn(ab, "failed to power up hif during resume: %d\n", ret);
++	}
+ 
+ 	return ret;
+ }
+@@ -240,6 +244,10 @@
+ 	ret = ath12k_core_continue_suspend_resume(ab);
+ 	if (ret <= 0)
+ 		return ret;
++
++	/* No restart completion follows a failed resume_early power-up. */
++	if (ab->resume_error)
++		return ab->resume_error;
+ 
+ 	time_left = wait_for_completion_timeout(&ab->restart_completed,
+ 						ATH12K_RESET_TIMEOUT_HZ);
+diff --git a/drivers/net/wireless/ath/ath12k/core.h b/drivers/net/wireless/ath/ath12k/core.h
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -1113,6 +1113,7 @@
+ 	} fw;
+ 
+ 	struct completion restart_completed;
++	int resume_error;
+ 
+ #ifdef CONFIG_ACPI
+ 

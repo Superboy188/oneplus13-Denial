@@ -1,0 +1,220 @@
+PCI: qcom: Check OPP release and unwind a failed noirq suspend
+
+With an OPP table, paths belong to the OPP framework. icc_disable(NULL)
+cannot report their failure. Restore the controller if OPP release fails,
+since DPM skips resume_noirq for the failed device. Retain the existing
+policy for a live link and report link and OPP status under PM debugging.
+
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -34,6 +34,7 @@
+ #include <linux/regulator/consumer.h>
+ #include <linux/reset.h>
+ #include <linux/slab.h>
++#include <linux/suspend.h>
+ #include <linux/types.h>
+ #include <linux/units.h>
+ 
+@@ -1801,6 +1802,8 @@
+ 
+ 	speed = FIELD_GET(PCI_EXP_LNKSTA_CLS, status);
+ 	width = FIELD_GET(PCI_EXP_LNKSTA_NLW, status);
++	pm_pr_dbg("%s: negotiated Gen%u x%u, OPP=%d\n",
++		  dev_name(pci->dev), speed, width, pcie->use_pm_opp);
+ 
+ 	if (pcie->icc_mem) {
+ 		ret = icc_set_bw(pcie->icc_mem, 0,
+@@ -2450,6 +2453,75 @@
+ 	return ret;
+ }
+ 
++static int qcom_pcie_resume_noirq(struct device *dev)
++{
++	struct qcom_pcie *pcie;
++	int ret;
++	const struct qcom_pcie_cfg *pcie_cfg = of_device_get_match_data(dev);
++
++	if (pcie_cfg && pcie_cfg->firmware_managed)
++		return 0;
++
++	pcie = dev_get_drvdata(dev);
++	if (!pcie)
++		return 0;
++
++	if (pcie->pci->suspended) {
++		if (pcie->use_pm_opp) {
++			ret = qcom_pcie_set_max_opp(dev);
++			if (ret) {
++				dev_err(dev, "Failed to set max OPP: %d\n", ret);
++				return ret;
++			}
++		}
++
++		ret = icc_enable(pcie->icc_cpu);
++		if (ret) {
++			dev_err(dev, "Failed to enable CPU-PCIe interconnect path: %d\n", ret);
++			return ret;
++		}
++
++		ret = icc_enable(pcie->icc_mem);
++		if (ret) {
++			dev_err(dev, "Failed to enable PCIe-MEM interconnect path: %d\n", ret);
++			goto disable_icc_cpu;
++		}
++
++		ret = dw_pcie_resume_noirq(pcie->pci);
++		if (ret)
++			goto disable_icc_mem;
++
++		qcom_pcie_enable_global_events(pcie);
++	} else {
++		if (pm_suspend_target_state != PM_SUSPEND_MEM) {
++			if (pcie->use_pm_opp) {
++				ret = qcom_pcie_set_max_opp(dev);
++				if (ret) {
++					dev_err(dev, "Failed to set max OPP: %d\n", ret);
++					return ret;
++				}
++			}
++
++			ret = icc_enable(pcie->icc_cpu);
++			if (ret) {
++				dev_err(dev, "Failed to enable CPU-PCIe interconnect path: %d\n",
++					ret);
++				return ret;
++			}
++		}
++	}
++
++	qcom_pcie_icc_opp_update(pcie);
++
++	return 0;
++disable_icc_mem:
++	icc_disable(pcie->icc_mem);
++disable_icc_cpu:
++	icc_disable(pcie->icc_cpu);
++
++	return ret;
++}
++
+ static int qcom_pcie_suspend_noirq(struct device *dev)
+ {
+ 	struct qcom_pcie *pcie;
+@@ -2466,6 +2538,26 @@
+ 	ret = dw_pcie_suspend_noirq(pcie->pci);
+ 	if (ret)
+ 		return ret;
++
++	/* The OPP owns both paths. There are no separate ICC handles. */
++	if (pcie->use_pm_opp) {
++		int err;
++
++		if (!pcie->pci->suspended && pm_suspend_target_state == PM_SUSPEND_MEM)
++			return 0;
++
++		ret = dev_pm_opp_set_opp(dev, NULL);
++		pm_pr_dbg("%s: link stopped=%d, OPP release=%d\n",
++			  dev_name(dev), pcie->pci->suspended, ret);
++		if (!ret)
++			return 0;
++
++		/* DPM will not resume the device whose suspend failed. */
++		err = qcom_pcie_resume_noirq(dev);
++		if (err)
++			dev_err(dev, "failed to restore host after OPP error: %d\n", err);
++		return ret;
++	}
+ 
+ 	if (pcie->pci->suspended) {
+ 		ret = icc_disable(pcie->icc_mem);
+@@ -2475,9 +2567,6 @@
+ 		ret = icc_disable(pcie->icc_cpu);
+ 		if (ret)
+ 			dev_err(dev, "Failed to disable CPU-PCIe interconnect path: %d\n", ret);
+-
+-		if (pcie->use_pm_opp)
+-			dev_pm_opp_set_opp(pcie->pci->dev, NULL);
+ 	} else {
+ 		/*
+ 		 * Set minimum bandwidth required to keep data path
+@@ -2504,80 +2593,8 @@
+ 			if (ret)
+ 				dev_err(dev, "Failed to disable CPU-PCIe interconnect path: %d\n",
+ 					ret);
+-
+-			if (pcie->use_pm_opp)
+-				dev_pm_opp_set_opp(pcie->pci->dev, NULL);
+ 		}
+ 	}
+-	return ret;
+-}
+-
+-static int qcom_pcie_resume_noirq(struct device *dev)
+-{
+-	struct qcom_pcie *pcie;
+-	int ret;
+-	const struct qcom_pcie_cfg *pcie_cfg = of_device_get_match_data(dev);
+-
+-	if (pcie_cfg && pcie_cfg->firmware_managed)
+-		return 0;
+-
+-	pcie = dev_get_drvdata(dev);
+-	if (!pcie)
+-		return 0;
+-
+-	if (pcie->pci->suspended) {
+-		if (pcie->use_pm_opp) {
+-			ret = qcom_pcie_set_max_opp(dev);
+-			if (ret) {
+-				dev_err(dev, "Failed to set max OPP: %d\n", ret);
+-				return ret;
+-			}
+-		}
+-
+-		ret = icc_enable(pcie->icc_cpu);
+-		if (ret) {
+-			dev_err(dev, "Failed to enable CPU-PCIe interconnect path: %d\n", ret);
+-			return ret;
+-		}
+-
+-		ret = icc_enable(pcie->icc_mem);
+-		if (ret) {
+-			dev_err(dev, "Failed to enable PCIe-MEM interconnect path: %d\n", ret);
+-			goto disable_icc_cpu;
+-		}
+-
+-		ret = dw_pcie_resume_noirq(pcie->pci);
+-		if (ret)
+-			goto disable_icc_mem;
+-
+-		qcom_pcie_enable_global_events(pcie);
+-	} else {
+-		if (pm_suspend_target_state != PM_SUSPEND_MEM) {
+-			if (pcie->use_pm_opp) {
+-				ret = qcom_pcie_set_max_opp(dev);
+-				if (ret) {
+-					dev_err(dev, "Failed to set max OPP: %d\n", ret);
+-					return ret;
+-				}
+-			}
+-
+-			ret = icc_enable(pcie->icc_cpu);
+-			if (ret) {
+-				dev_err(dev, "Failed to enable CPU-PCIe interconnect path: %d\n",
+-					ret);
+-				return ret;
+-			}
+-		}
+-	}
+-
+-	qcom_pcie_icc_opp_update(pcie);
+-
+-	return 0;
+-disable_icc_mem:
+-	icc_disable(pcie->icc_mem);
+-disable_icc_cpu:
+-	icc_disable(pcie->icc_cpu);
+-
+ 	return ret;
+ }
+ 

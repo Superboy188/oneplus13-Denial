@@ -1,0 +1,31 @@
+wifi: ath12k: Distinguish MHI power cycling from a skipped PM callback
+
+Use existing PM debug messages. The keep-dev call has no return value,
+so only report that it returned, not a firmware acknowledgement.
+
+--- a/drivers/net/wireless/ath/ath12k/mhi.c
++++ b/drivers/net/wireless/ath/ath12k/mhi.c
+@@ -4,6 +4,7 @@
+  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
+ 
++#include <linux/suspend.h>
+ #include <linux/msi.h>
+ #include <linux/pci.h>
+ #include <linux/firmware.h>
+@@ -433,6 +434,7 @@
+ 		 * case as well.
+ 		 */
+ 		ret = mhi_sync_power_up(ab_pci->mhi_ctrl);
++		pm_pr_dbg("%s: MHI sync power up returned %d\n", dev_name(ab->dev), ret);
+ 		break;
+ 	case ATH12K_MHI_POWER_OFF:
+ 		mhi_power_down(ab_pci->mhi_ctrl, true);
+@@ -440,6 +442,7 @@
+ 		break;
+ 	case ATH12K_MHI_POWER_OFF_KEEP_DEV:
+ 		mhi_power_down_keep_dev(ab_pci->mhi_ctrl, true);
++		pm_pr_dbg("%s: MHI power down (keep devices) returned\n", dev_name(ab->dev));
+ 		ret = 0;
+ 		break;
+ 	case ATH12K_MHI_FORCE_POWER_OFF:

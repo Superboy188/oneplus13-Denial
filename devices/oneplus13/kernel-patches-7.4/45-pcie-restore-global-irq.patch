@@ -1,0 +1,64 @@
+PCI: qcom: Restore global events after full noirq resume
+
+A controller reset loses PARF_INT_ALL_MASK. Reuse the event mask
+programmed at probe and Root Port recovery after a successful full
+resume. Leave retained links and controllers without an IRQ alone.
+Wait for the DWC resume path to complete before arming interrupts,
+as the host can still be powered down on a link timeout.
+
+---
+diff --git a/drivers/pci/controller/dwc/pcie-qcom.c b/drivers/pci/controller/dwc/pcie-qcom.c
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -1855,6 +1855,14 @@
+ 	return ret;
+ }
+ 
++/* PARF_INT_ALL_MASK is not retained across controller resets. */
++static void qcom_pcie_enable_global_events(struct qcom_pcie *pcie)
++{
++	if (pcie->global_irq)
++		writel_relaxed(PARF_INT_ALL_LINK_DOWN | PARF_INT_MSI_DEV_0_7,
++			       pcie->parf + PARF_INT_ALL_MASK);
++}
++
+ /*
+  * Qcom PCIe controllers only support one Root Port per controller instance. So
+  * this function ignores the 'pci_dev' associated with the Root Port and just
+@@ -1907,14 +1915,7 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	/*
+-	 * Re-enable global IRQ events as the PARF_INT_ALL_MASK register is
+-	 * non-sticky.
+-	 */
+-	if (pcie->global_irq)
+-		writel_relaxed(PARF_INT_ALL_LINK_DOWN | PARF_INT_MSI_DEV_0_7,
+-				pcie->parf + PARF_INT_ALL_MASK);
+-
++	qcom_pcie_enable_global_events(pcie);
+ 	qcom_pcie_start_link(pci);
+ 
+ 	ret = dw_pcie_wait_for_link(pci);
+@@ -2422,10 +2423,8 @@
+ 			goto err_host_deinit;
+ 		}
+ 
+-		writel_relaxed(PARF_INT_ALL_LINK_DOWN | PARF_INT_MSI_DEV_0_7,
+-				pcie->parf + PARF_INT_ALL_MASK);
+-
+ 		pcie->global_irq = irq;
++		qcom_pcie_enable_global_events(pcie);
+ 	}
+ 
+ 	qcom_pcie_icc_opp_update(pcie);
+@@ -2550,6 +2549,8 @@
+ 		ret = dw_pcie_resume_noirq(pcie->pci);
+ 		if (ret)
+ 			goto disable_icc_mem;
++
++		qcom_pcie_enable_global_events(pcie);
+ 	} else {
+ 		if (pm_suspend_target_state != PM_SUSPEND_MEM) {
+ 			if (pcie->use_pm_opp) {

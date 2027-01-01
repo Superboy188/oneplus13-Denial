@@ -1,0 +1,253 @@
+pstore/ram: Sample the console through its existing mapping
+
+Provide a root-only debugfs snapshot without opening an attribute-aliasing
+/dev/mem mapping. Only open allocates and copies; normal writers have no
+new locks or branches. Preserve raw header and full region with observed
+header values and actual mapping metadata. Samples are explicitly non-atomic.
+No reset, SDI, download-mode, ECC or persistence behavior is changed.
+
+--- a/fs/pstore/ram.c
++++ b/fs/pstore/ram.c
+@@ -9,6 +9,7 @@
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
+ #include <linux/kernel.h>
++#include <linux/debugfs.h>
+ #include <linux/err.h>
+ #include <linux/module.h>
+ #include <linux/version.h>
+@@ -104,6 +105,7 @@
+ 	unsigned int ftrace_read_cnt;
+ 	unsigned int pmsg_read_cnt;
+ 	struct pstore_info pstore;
++	struct dentry *debugfs;
+ };
+ 
+ static struct platform_device *dummy;
+@@ -720,6 +722,65 @@
+ 	return 0;
+ }
+ 
++/* Open is protected against removal by the regular debugfs proxy. */
++static int ramoops_snapshot_open(struct inode *inode, struct file *file)
++{
++	struct persistent_ram_snapshot *snap;
++
++	if (file->f_mode & FMODE_WRITE)
++		return -EACCES;
++	snap = persistent_ram_snapshot(inode->i_private);
++	if (IS_ERR(snap))
++		return PTR_ERR(snap);
++	file->private_data = snap;
++	return 0;
++}
++
++static ssize_t ramoops_snapshot_read(struct file *file, char __user *buf,
++				    size_t count, loff_t *ppos)
++{
++	struct persistent_ram_snapshot *snap = file->private_data;
++	loff_t raw_pos;
++	ssize_t ret;
++
++	if (*ppos < 0)
++		return -EINVAL;
++	if (*ppos < snap->info_size)
++		return simple_read_from_buffer(buf, count, ppos,
++					       snap->info, snap->info_size);
++
++	raw_pos = *ppos - snap->info_size;
++	ret = simple_read_from_buffer(buf, count, &raw_pos,
++				      snap->raw, snap->raw_size);
++	if (ret > 0)
++		*ppos += ret;
++	return ret;
++}
++
++static loff_t ramoops_snapshot_llseek(struct file *file, loff_t offset,
++				     int whence)
++{
++	struct persistent_ram_snapshot *snap = file->private_data;
++
++	return fixed_size_llseek(file, offset, whence,
++				snap->info_size + snap->raw_size);
++}
++
++static int ramoops_snapshot_release(struct inode *inode, struct file *file)
++{
++	/* Only the private copy is used here; the zone may have been removed. */
++	kvfree(file->private_data);
++	return 0;
++}
++
++static const struct file_operations ramoops_snapshot_fops = {
++	.owner = THIS_MODULE,
++	.open = ramoops_snapshot_open,
++	.read = ramoops_snapshot_read,
++	.llseek = ramoops_snapshot_llseek,
++	.release = ramoops_snapshot_release,
++};
++
+ static int ramoops_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -867,6 +928,13 @@
+ 	mem_type = pdata->mem_type;
+ 	ramoops_ecc = pdata->ecc_info.ecc_size;
+ 
++	if (cxt->cprz) {
++		cxt->debugfs = debugfs_create_dir("ramoops", NULL);
++		if (!IS_ERR(cxt->debugfs))
++			debugfs_create_file("console_snapshot", 0400, cxt->debugfs,
++					    cxt->cprz, &ramoops_snapshot_fops);
++	}
++
+ 	pr_info("using 0x%lx@0x%llx, ecc: %d\n",
+ 		cxt->size, (unsigned long long)cxt->phys_addr,
+ 		cxt->ecc_info.ecc_size);
+@@ -887,6 +955,9 @@
+ {
+ 	struct ramoops_context *cxt = &oops_cxt;
+ 
++	/* Wait for any in-progress open before freeing its live mapping. */
++	debugfs_remove_recursive(cxt->debugfs);
++	cxt->debugfs = NULL;
+ 	pstore_unregister(&cxt->pstore);
+ 
+ 	kvfree(cxt->pstore.buf);
+--- a/fs/pstore/ram_core.c
++++ b/fs/pstore/ram_core.c
+@@ -11,6 +11,7 @@
+ #include <linux/init.h>
+ #include <linux/io.h>
+ #include <linux/kernel.h>
++#include <linux/ktime.h>
+ #include <linux/list.h>
+ #include <linux/rslib.h>
+ #include <linux/slab.h>
+@@ -511,7 +512,9 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	if (pfn_valid(start >> PAGE_SHIFT))
++	prz->memtype = memtype;
++	prz->mapped_with_vmap = pfn_valid(start >> PAGE_SHIFT);
++	if (prz->mapped_with_vmap)
+ 		prz->vaddr = persistent_ram_vmap(start, size, memtype);
+ 	else
+ 		prz->vaddr = persistent_ram_iomap(start, size, memtype,
+@@ -646,3 +649,59 @@
+ 	persistent_ram_free(&prz);
+ 	return ERR_PTR(ret);
+ }
++
++/**
++ * persistent_ram_snapshot() - sample through the writer's existing mapping
++ * @prz: console zone kept alive by debugfs removal protection
++ *
++ * Called only from a debugfs open in process context. Do not take buffer_lock:
++ * writers release it before copying data, so it cannot make the sample atomic.
++ * In particular, equal headers do not prove that no write overlapped the copy.
++ * This must never write, remap, repair ECC, or disturb the writer's ring state.
++ */
++struct persistent_ram_snapshot *
++persistent_ram_snapshot(struct persistent_ram_zone *prz)
++{
++	struct persistent_ram_snapshot *snap;
++	u32 sig_before, sig_after;
++	int start_before, start_after, size_before, size_after;
++	u64 started, finished;
++
++	snap = kvmalloc(struct_size(snap, raw, prz->size), GFP_KERNEL);
++	if (!snap)
++		return ERR_PTR(-ENOMEM);
++
++	started = ktime_get_ns();
++	sig_before = READ_ONCE(prz->buffer->sig);
++	start_before = atomic_read(&prz->buffer->start);
++	size_before = atomic_read(&prz->buffer->size);
++	rmb();
++	if (prz->mapped_with_vmap)
++		memcpy(snap->raw, prz->vaddr, prz->size);
++	else
++		memcpy_fromio(snap->raw, (void __iomem *)prz->vaddr, prz->size);
++	rmb();
++	sig_after = READ_ONCE(prz->buffer->sig);
++	start_after = atomic_read(&prz->buffer->start);
++	size_after = atomic_read(&prz->buffer->size);
++	finished = ktime_get_ns();
++
++	snap->raw_size = prz->size;
++	snap->info_size = scnprintf(snap->info, sizeof(snap->info),
++		"format=ramoops-console-snapshot-v1\n"
++		"consistency=non-atomic\n"
++		"paddr=%#llx\nraw_size=%zu\nheader_size=%zu\nbuffer_size=%zu\n"
++		"mem_type=%u\nmapping=%s\necc_size=%d\n"
++		"started_ns=%llu\nfinished_ns=%llu\n"
++		"sig_before=%#x\nstart_before=%d\nsize_before=%d\n"
++		"sig_after=%#x\nstart_after=%d\nsize_after=%d\n\n",
++		(unsigned long long)prz->paddr, prz->size,
++		sizeof(*prz->buffer), prz->buffer_size, prz->memtype,
++		prz->mapped_with_vmap ? "vmap" : "iomap",
++		prz->ecc_info.ecc_size,
++		(unsigned long long)started, (unsigned long long)finished,
++		sig_before, start_before, size_before,
++		sig_after, start_after, size_after);
++
++	return snap;
++}
+--- a/fs/pstore/ram_internal.h
++++ b/fs/pstore/ram_internal.h
+@@ -60,6 +60,8 @@
+ 	phys_addr_t paddr;
+ 	size_t size;
+ 	void *vaddr;
++	unsigned int memtype;
++	bool mapped_with_vmap;
+ 	char *label;
+ 	enum pstore_type_id type;
+ 	u32 flags;
+@@ -96,3 +98,14 @@
+ void persistent_ram_free_old(struct persistent_ram_zone *prz);
+ ssize_t persistent_ram_ecc_string(struct persistent_ram_zone *prz,
+ 	char *str, size_t len);
++
++/* An immutable userspace sample, not an atomic image of concurrent writers. */
++struct persistent_ram_snapshot {
++	size_t info_size;
++	size_t raw_size;
++	char info[768];
++	u8 raw[];
++};
++
++struct persistent_ram_snapshot *
++persistent_ram_snapshot(struct persistent_ram_zone *prz);
+--- /dev/null
++++ b/Documentation/ABI/testing/debugfs-ramoops
+@@ -0,0 +1,27 @@
++What:           /sys/kernel/debug/ramoops/console_snapshot
++Date:           December 2026
++Contact:        Linux pstore developers <linux-hardening@vger.kernel.org>
++Description:
++                Root-readable diagnostic sample of the current console zone,
++                taken through ramoops' existing mapping. No new mapping or
++                persistent write is made. Present with CONFIG_DEBUG_FS when
++                a ramoops console zone was successfully registered.
++
++                Each open allocates one immutable copy. The output begins
++                with newline-separated key=value ASCII fields, terminated
++                by an empty line, followed by exactly raw_size bytes copied
++                from the mapping, including the persistent ring header and
++                any ECC area. The first field identifies the format as
++                ramoops-console-snapshot-v1. Metadata describes paddr,
++                raw_size, header_size, buffer_size, mem_type, the actual
++                mapping branch (vmap/iomap), ecc_size, monotonic start/end
++                timestamps in ns, and sig/start/size observed before and
++                after copying. These header observations are not ECC-fixed.
++
++                consistency=non-atomic is intentional: writers may overlap
++                the copy, and even equal before/after header values cannot
++                prove otherwise. Use quiescent samples as diagnostic evidence,
++                never as a coherent view or a substitute for pstore recovery.
++                Sampling does not stop logging or take the writer's spinlock.
++                Seek and repeated reads on one open use only the private copy.
++                Writes, mmap and ioctls are not provided.

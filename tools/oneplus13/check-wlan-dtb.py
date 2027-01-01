@@ -69,7 +69,7 @@ def inspect(blob, *, combined=False):
     if bp['function'] != b'normal\0' or cells(bp['power-source']) != [1] or 'bias-disable' not in bp:
         raise ValueError('BT/PMU enable pin settings')
     port = tree.nodes[wifi.rsplit('/', 1)[0]]
-    if cells(port['reset-gpios']) != [wlan[0], 102, 1] or cells(port['wake-gpios']) != [wlan[0], 104, 0]:
+    if cells(port['reset-gpios']) != [wlan[0], 102, 1] or cells(port['wake-gpios']) != [wlan[0], 104, 1]:
         raise ValueError('Wrong PCIe reset/wake routing')
     clock = cells(tree.nodes[pmu]['clocks'])
     if (len(clock) != 2 or clock[1] != 6 or b'qcom,sm8750-rpmh-clk' not in

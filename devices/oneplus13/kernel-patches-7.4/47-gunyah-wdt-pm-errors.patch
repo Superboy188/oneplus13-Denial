@@ -1,0 +1,30 @@
+watchdog: gunyah: Report suspend and resume errors to the PM core
+
+A rejected stop can leave an active watchdog running while tasks
+are frozen. Abort suspend on this error. Propagate failures to set
+the timeout or restart the watchdog on resume so the PM core can
+record the failed device and stage. Keep the existing operation
+order and skip inactive watchdogs as before.
+
+---
+diff --git a/drivers/watchdog/gunyah_wdt.c b/drivers/watchdog/gunyah_wdt.c
+--- a/drivers/watchdog/gunyah_wdt.c
++++ b/drivers/watchdog/gunyah_wdt.c
+@@ -247,7 +247,7 @@
+ 	struct watchdog_device *wdd = dev_get_drvdata(dev);
+ 
+ 	if (watchdog_active(wdd))
+-		gunyah_wdt_stop(wdd);
++		return gunyah_wdt_stop(wdd);
+ 
+ 	return 0;
+ }
+@@ -257,7 +257,7 @@
+ 	struct watchdog_device *wdd = dev_get_drvdata(dev);
+ 
+ 	if (watchdog_active(wdd))
+-		gunyah_wdt_enable(wdd);
++		return gunyah_wdt_enable(wdd);
+ 
+ 	return 0;
+ }

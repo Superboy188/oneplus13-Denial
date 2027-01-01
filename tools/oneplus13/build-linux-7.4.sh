@@ -98,10 +98,17 @@ kmake drivers/gpu/drm/{msm/,panel/panel-aa569/,drm_mipi_dsi.o,drm_damage_helper.
     sound/soc/codecs/{wcd-mbhc-v2,wcd939x}.o \
     sound/soc/qcom/qdsp6/{q6apm,q6prm,audioreach,topology}.o drivers/soc/qcom/apr.o \
     drivers/soundwire/qcom.o drivers/usb/typec/ucsi/{ucsi,ucsi_glink,psy}.o drivers/soc/qcom/pmic_glink.o \
+    drivers/soc/qcom/pmic_glink_altmode.o drivers/rtc/rtc-pm8xxx.o \
+    fs/exfat/ fs/ntfs3/ fs/isofs/ fs/udf/ fs/nls/ \
     drivers/usb/typec/mux/wcd939x-usbss.o drivers/phy/qualcomm/phy-qcom-eusb2-repeater.o \
-    drivers/misc/fastrpc.o drivers/nvmem/qcom-spmi-sdam.o drivers/power/supply/qcom_battmgr.o drivers/remoteproc/qcom_q6v5_pas.o \
-    drivers/clk/qcom/gdsc.o drivers/pmdomain/qcom/rpmhpd.o drivers/crypto/qce/core.o \
-    drivers/soc/qcom/rpmh{,-rsc}.o drivers/interconnect/core.o \
+    drivers/usb/dwc3/{core,dwc3-qcom}.o \
+    drivers/pci/controller/dwc/{pcie-qcom,pcie-designware-host}.o \
+    drivers/pci/pcie/bwctrl.o \
+    drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.o \
+    drivers/dma/qcom/bam_dma.o drivers/misc/fastrpc.o drivers/nvmem/qcom-spmi-sdam.o drivers/power/supply/qcom_battmgr.o drivers/remoteproc/qcom_q6v5_pas.o \
+    drivers/thermal/{gov_step_wise,devfreq_cooling}.o \
+    drivers/clk/qcom/gdsc.o drivers/pmdomain/{core,qcom/rpmhpd}.o fs/pstore/ drivers/crypto/qce/core.o \
+    drivers/soc/qcom/rpmh{,-rsc}.o drivers/irqchip/qcom-pdc.o drivers/cpuidle/cpuidle-psci.o drivers/interconnect/core.o \
     drivers/net/wireless/ath/ath12k/ drivers/iommu/arm/arm-smmu/arm-smmu-qcom.o \
     drivers/watchdog/gunyah_wdt.o drivers/firmware/qcom/qcom_scm.o drivers/uio/msm_sharedmem/ \
     drivers/bluetooth/{btqca,hci_qca}.o drivers/power/sequencing/pwrseq-qcom-wcn.o \

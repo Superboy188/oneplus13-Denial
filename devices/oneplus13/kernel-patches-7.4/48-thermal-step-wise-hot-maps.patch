@@ -1,0 +1,55 @@
+thermal: step_wise: Honor explicit cooling maps on hot trips
+
+A passive trip ramps cooling with the temperature trend. A second
+passive map with an unrestricted lower bound cannot force maximum
+cooling in one update, and a fixed lower bound cannot describe a
+speed-binned device.
+
+Use the resolved upper bound for a hot trip with a cooling map,
+regardless of trend. Release this vote at the hysteresis threshold.
+The normal aggregation still selects the strongest vote across zones.
+Leave unmapped hot trips, driver callbacks and critical actions alone.
+
+---
+diff --git a/drivers/thermal/gov_step_wise.c b/drivers/thermal/gov_step_wise.c
+--- a/drivers/thermal/gov_step_wise.c
++++ b/drivers/thermal/gov_step_wise.c
+@@ -34,6 +34,14 @@
+ {
+ 	struct thermal_cooling_device *cdev = instance->cdev;
+ 	unsigned long cur_state;
++
++	/*
++	 * An explicit cooling map on a hot trip requests the full permitted
++	 * state until the trip clears. The core resolves an unrestricted
++	 * upper bound from the cooling device, including speed-binned OPPs.
++	 */
++	if (instance->trip->type == THERMAL_TRIP_HOT)
++		return throttle ? instance->upper : THERMAL_NO_TARGET;
+ 
+ 	/*
+ 	 * We keep this instance the way it is by default.
+@@ -93,12 +101,12 @@
+ 		trip_id, trip->type, trip_threshold, trend, throttle);
+ 
+ 	list_for_each_entry(instance, &td->thermal_instances, trip_node) {
+-		int old_target;
++		unsigned long old_target;
+ 
+ 		old_target = instance->target;
+ 		instance->target = get_target_state(instance, trend, throttle);
+ 
+-		dev_dbg(&instance->cdev->device, "old_target=%d, target=%ld\n",
++		dev_dbg(&instance->cdev->device, "old_target=%lu, target=%lu\n",
+ 			old_target, instance->target);
+ 
+ 		if (instance->initialized && old_target == instance->target)
+@@ -131,7 +139,7 @@
+ 
+ 		if (trip->temperature == THERMAL_TEMP_INVALID ||
+ 		    trip->type == THERMAL_TRIP_CRITICAL ||
+-		    trip->type == THERMAL_TRIP_HOT)
++		    (trip->type == THERMAL_TRIP_HOT && list_empty(&td->thermal_instances)))
+ 			continue;
+ 
+ 		thermal_zone_trip_update(tz, td, td->threshold);

@@ -1,0 +1,446 @@
+Subject: [PATCH] soc: qcom: pmic_glink: freeze ordered notifications across sleep
+
+Port 68d095c6e8 and ordered state/notification and wakeup-source follow-ups
+from yzddmr6/linux-sm8750 e87020348141086978e542fcd9661fbf4359e82a.
+Keep the local role API; scope rpmsg registration to the parent lifetime; every notification for a
+wakeup-enabled client wakes by default. Synchronous responses remain direct.
+
+--- a/drivers/soc/qcom/pmic_glink.c
++++ b/drivers/soc/qcom/pmic_glink.c
+@@ -9,6 +9,10 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_wakeup.h>
++#include <linux/string.h>
++#include <linux/suspend.h>
++#include <linux/workqueue.h>
+ #include <linux/rpmsg.h>
+ #include <linux/slab.h>
+ #include <linux/soc/qcom/pdr.h>
+@@ -16,6 +20,7 @@
+ #include <linux/spinlock.h>
+ 
+ #define PMIC_GLINK_SEND_TIMEOUT (5 * HZ)
++#define PMIC_GLINK_MAX_NOTIFICATIONS 64
+ 
+ enum {
+ 	PMIC_GLINK_CLIENT_BATT = 0,
+@@ -44,6 +49,7 @@
+ 	/* serializing client_state and pdr_state updates */
+ 	struct mutex state_lock;
+ 	unsigned int client_state;
++	unsigned int service_state;
+ 	unsigned int pdr_state;
+ 	bool pdr_available;
+ 
+@@ -51,6 +57,12 @@
+ 	spinlock_t client_lock;
+ 	struct list_head clients;
+ 	unsigned long host_sources;
++	spinlock_t event_lock;
++	struct list_head events;
++	unsigned int num_notifications;
++	unsigned int num_dropped;
++	struct work_struct deliver_work;
++	struct wakeup_source *ws;
+ };
+ 
+ static struct pmic_glink *__pmic_glink;
+@@ -60,12 +72,21 @@
+ 	struct list_head node;
+ 
+ 	struct pmic_glink *pg;
++	struct device *dev;
+ 	unsigned int id;
+ 
+ 	void (*cb)(const void *data, size_t len, void *priv);
+ 	void (*pdr_notify)(void *priv, int state);
+ 	void (*roles_changed)(void *priv, unsigned long sources);
+ 	void *priv;
++};
++
++/* A notification, or a change of the service state if @len is 0 */
++struct pmic_glink_event {
++	struct list_head node;
++	unsigned int state;
++	size_t len;
++	u8 data[] __counted_by(len);
+ };
+ 
+ static void _devm_pmic_glink_release_client(struct device *dev, void *res)
+@@ -93,6 +114,7 @@
+ 		return ERR_PTR(-ENOMEM);
+ 
+ 	client->pg = pg;
++	client->dev = dev;
+ 	client->id = id;
+ 	client->cb = cb;
+ 	client->pdr_notify = pdr;
+@@ -207,20 +229,29 @@
+ }
+ EXPORT_SYMBOL_GPL(pmic_glink_send_checked);
+ 
+-static int pmic_glink_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
+-				     int len, void *priv, u32 addr)
+-{
++static bool pmic_glink_is_wakeup_event(struct pmic_glink *pg, const void *data, size_t len)
++{
++	const struct pmic_glink_hdr *hdr = data;
+ 	struct pmic_glink_client *client;
+-	struct pmic_glink_hdr *hdr;
+-	struct pmic_glink *pg = dev_get_drvdata(&rpdev->dev);
++
++	guard(spinlock_irqsave)(&pg->client_lock);
++
++	list_for_each_entry(client, &pg->clients, node) {
++		if (client->id != le32_to_cpu(hdr->owner) || !client->dev ||
++		    !device_may_wakeup(client->dev))
++			continue;
++
++		return true;
++	}
++
++	return false;
++}
++
++static void pmic_glink_dispatch(struct pmic_glink *pg, const void *data, size_t len)
++{
++	const struct pmic_glink_hdr *hdr = data;
++	struct pmic_glink_client *client;
+ 	unsigned long flags;
+-
+-	if (len < sizeof(*hdr)) {
+-		dev_warn(pg->dev, "ignoring truncated message\n");
+-		return 0;
+-	}
+-
+-	hdr = data;
+ 
+ 	spin_lock_irqsave(&pg->client_lock, flags);
+ 	list_for_each_entry(client, &pg->clients, node) {
+@@ -228,6 +259,78 @@
+ 			client->cb(data, len, client->priv);
+ 	}
+ 	spin_unlock_irqrestore(&pg->client_lock, flags);
++}
++
++static void pmic_glink_add_notification(struct pmic_glink *pg, const void *data, size_t len)
++{
++	struct pmic_glink_event *event;
++
++	lockdep_assert_held(&pg->event_lock);
++
++	/*
++	 * Vendor charger notifications (Xiaomi MCA, OPLUS) can be ordered
++	 * commands, identical ones included, so keep every one in order.
++	 */
++	if (pg->num_notifications == PMIC_GLINK_MAX_NOTIFICATIONS) {
++		list_for_each_entry(event, &pg->events, node) {
++			if (event->len)
++				break;
++		}
++		list_del(&event->node);
++		kfree(event);
++		pg->num_notifications--;
++		pg->num_dropped++;
++	}
++
++	event = kmalloc_flex(*event, data, len, GFP_ATOMIC);
++	if (!event) {
++		pg->num_dropped++;
++		return;
++	}
++
++	event->len = len;
++	memcpy(event->data, data, len);
++	list_add_tail(&event->node, &pg->events);
++	pg->num_notifications++;
++}
++
++static int pmic_glink_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
++				     int len, void *priv, u32 addr)
++{
++	struct pmic_glink_hdr *hdr;
++	struct pmic_glink *pg = dev_get_drvdata(&rpdev->dev);
++	bool wakeup;
++
++	if (len < sizeof(*hdr)) {
++		dev_warn(pg->dev, "ignoring truncated message\n");
++		return 0;
++	}
++
++	hdr = data;
++
++	/*
++	 * The sender of a request is waiting for the response. Queue only
++	 * notifications: vendor firmware answers some requests with other
++	 * message types, and a client may wait for those from its own system
++	 * sleep callbacks, while the queue is frozen.
++	 */
++	if (le32_to_cpu(hdr->type) != PMIC_GLINK_NOTIFY) {
++		pmic_glink_dispatch(pg, data, len);
++		return 0;
++	}
++
++	wakeup = pmic_glink_is_wakeup_event(pg, data, len);
++
++	guard(spinlock_irqsave)(&pg->event_lock);
++
++	/* Keep the system awake until the notification has been passed on */
++	if (wakeup) {
++		__pm_stay_awake(pg->ws);
++		pm_system_wakeup();
++	}
++
++	pmic_glink_add_notification(pg, data, len);
++	queue_work(system_freezable_wq, &pg->deliver_work);
+ 
+ 	return 0;
+ }
+@@ -268,13 +371,14 @@
+ 	auxiliary_device_uninit(aux);
+ }
+ 
+-static void pmic_glink_state_notify_clients(struct pmic_glink *pg)
+-{
+-	struct pmic_glink_client *client;
+-	unsigned int new_state = pg->client_state;
+-	unsigned long flags;
+-
+-	if (pg->client_state != SERVREG_SERVICE_STATE_UP) {
++static void pmic_glink_update_state(struct pmic_glink *pg)
++{
++	unsigned int new_state = pg->service_state;
++	struct pmic_glink_event *event;
++
++	lockdep_assert_held(&pg->state_lock);
++
++	if (pg->service_state != SERVREG_SERVICE_STATE_UP) {
+ 		if (pg->pdr_state == SERVREG_SERVICE_STATE_UP && pg->ept)
+ 			new_state = SERVREG_SERVICE_STATE_UP;
+ 	} else {
+@@ -282,15 +386,82 @@
+ 			new_state = SERVREG_SERVICE_STATE_DOWN;
+ 	}
+ 
+-	if (new_state != pg->client_state) {
+-		spin_lock_irqsave(&pg->client_lock, flags);
+-		if (new_state != SERVREG_SERVICE_STATE_UP)
+-			pg->host_sources = 0;
+-		list_for_each_entry(client, &pg->clients, node)
+-			client->pdr_notify(client->priv, new_state);
+-		spin_unlock_irqrestore(&pg->client_lock, flags);
+-		pg->client_state = new_state;
+-	}
++	if (new_state == pg->service_state)
++		return;
++
++	event = kzalloc_obj(*event);
++	if (!event)
++		return;
++
++	event->state = new_state;
++	pg->service_state = new_state;
++
++	guard(spinlock_irqsave)(&pg->event_lock);
++
++	list_add_tail(&event->node, &pg->events);
++	queue_work(system_freezable_wq, &pg->deliver_work);
++}
++
++static void pmic_glink_notify_state(struct pmic_glink *pg, unsigned int state)
++{
++	struct pmic_glink_client *client;
++	unsigned long flags;
++
++	guard(mutex)(&pg->state_lock);
++
++
++	spin_lock_irqsave(&pg->client_lock, flags);
++	if (state != SERVREG_SERVICE_STATE_UP)
++		pg->host_sources = 0;
++	list_for_each_entry(client, &pg->clients, node)
++		client->pdr_notify(client->priv, state);
++	spin_unlock_irqrestore(&pg->client_lock, flags);
++	pg->client_state = state;
++}
++
++static void pmic_glink_deliver_work(struct work_struct *work)
++{
++	struct pmic_glink *pg = container_of(work, struct pmic_glink, deliver_work);
++	struct pmic_glink_event *event;
++	unsigned int dropped;
++	unsigned long flags;
++
++	for (;;) {
++		spin_lock_irqsave(&pg->event_lock, flags);
++		event = list_first_entry_or_null(&pg->events, struct pmic_glink_event, node);
++		if (!event) {
++			dropped = pg->num_dropped;
++			pg->num_dropped = 0;
++			__pm_relax(pg->ws);
++			spin_unlock_irqrestore(&pg->event_lock, flags);
++			break;
++		}
++
++		list_del(&event->node);
++		if (event->len)
++			pg->num_notifications--;
++		spin_unlock_irqrestore(&pg->event_lock, flags);
++
++		if (event->len)
++			pmic_glink_dispatch(pg, event->data, event->len);
++		else
++			pmic_glink_notify_state(pg, event->state);
++		kfree(event);
++	}
++
++	if (dropped)
++		dev_warn(pg->dev, "%u notifications lost\n", dropped);
++}
++
++static void pmic_glink_release_events(void *data)
++{
++	struct pmic_glink *pg = data;
++	struct pmic_glink_event *event, *tmp;
++
++	disable_work_sync(&pg->deliver_work);
++
++	list_for_each_entry_safe(event, tmp, &pg->events, node)
++		kfree(event);
+ }
+ 
+ static void pmic_glink_pdr_callback(int state, char *svc_path, void *priv)
+@@ -300,7 +471,7 @@
+ 	guard(mutex)(&pg->state_lock);
+ 	pg->pdr_state = state;
+ 
+-	pmic_glink_state_notify_clients(pg);
++	pmic_glink_update_state(pg);
+ }
+ 
+ static int pmic_glink_rpmsg_probe(struct rpmsg_device *rpdev)
+@@ -320,7 +491,7 @@
+ 	pg->ept = rpdev->ept;
+ 	if (!pg->pdr_available)
+ 		pg->pdr_state = SERVREG_SERVICE_STATE_UP;
+-	pmic_glink_state_notify_clients(pg);
++	pmic_glink_update_state(pg);
+ 
+ 	return 0;
+ }
+@@ -338,7 +509,7 @@
+ 	pg->ept = NULL;
+ 	if (!pg->pdr_available)
+ 		pg->pdr_state = SERVREG_SERVICE_STATE_DOWN;
+-	pmic_glink_state_notify_clients(pg);
++	pmic_glink_update_state(pg);
+ }
+ 
+ static const struct rpmsg_device_id pmic_glink_rpmsg_id_match[] = {
+@@ -357,6 +528,11 @@
+ 	},
+ };
+ 
++static void pmic_glink_unregister_wakeup_source(void *ws)
++{
++	wakeup_source_unregister(ws);
++}
++
+ static int pmic_glink_probe(struct platform_device *pdev)
+ {
+ 	struct pdr_service *service;
+@@ -374,6 +550,22 @@
+ 	INIT_LIST_HEAD(&pg->clients);
+ 	spin_lock_init(&pg->client_lock);
+ 	mutex_init(&pg->state_lock);
++	pg->ws = wakeup_source_register(&pdev->dev, dev_name(&pdev->dev));
++	if (!pg->ws && IS_ENABLED(CONFIG_PM_SLEEP))
++		return -ENOMEM;
++
++	ret = devm_add_action_or_reset(&pdev->dev, pmic_glink_unregister_wakeup_source, pg->ws);
++	if (ret)
++		return ret;
++
++	INIT_LIST_HEAD(&pg->events);
++	spin_lock_init(&pg->event_lock);
++	INIT_WORK(&pg->deliver_work, pmic_glink_deliver_work);
++
++	ret = devm_add_action_or_reset(&pdev->dev, pmic_glink_release_events, pg);
++	if (ret)
++		return ret;
++
+ 
+ 	pg->data = of_device_get_match_data(&pdev->dev);
+ 	if (!pg->data)
+@@ -415,6 +607,14 @@
+ 	mutex_lock(&__pmic_glink_lock);
+ 	__pmic_glink = pg;
+ 	mutex_unlock(&__pmic_glink_lock);
++
++	ret = register_rpmsg_driver(&pmic_glink_rpmsg_driver);
++	if (ret) {
++		mutex_lock(&__pmic_glink_lock);
++		__pmic_glink = NULL;
++		mutex_unlock(&__pmic_glink_lock);
++		goto out_release_aux_devices;
++	}
+ 
+ 	return 0;
+ 
+@@ -446,6 +646,8 @@
+ 	if (pg->data->client_mask & BIT(PMIC_GLINK_CLIENT_UCSI))
+ 		pmic_glink_del_aux_device(pg, &pg->ucsi_aux);
+ 
++	unregister_rpmsg_driver(&pmic_glink_rpmsg_driver);
++
+ 	guard(mutex)(&__pmic_glink_lock);
+ 	__pmic_glink = NULL;
+ }
+@@ -481,30 +683,7 @@
+ 	},
+ };
+ 
+-static int pmic_glink_init(void)
+-{
+-	int ret;
+-
+-	ret = platform_driver_register(&pmic_glink_driver);
+-	if (ret < 0)
+-		return ret;
+-
+-	ret = register_rpmsg_driver(&pmic_glink_rpmsg_driver);
+-	if (ret < 0) {
+-		platform_driver_unregister(&pmic_glink_driver);
+-		return ret;
+-	}
+-
+-	return 0;
+-}
+-module_init(pmic_glink_init);
+-
+-static void pmic_glink_exit(void)
+-{
+-	unregister_rpmsg_driver(&pmic_glink_rpmsg_driver);
+-	platform_driver_unregister(&pmic_glink_driver);
+-}
+-module_exit(pmic_glink_exit);
++module_platform_driver(pmic_glink_driver);
+ 
+ MODULE_DESCRIPTION("Qualcomm PMIC GLINK driver");
+ MODULE_LICENSE("GPL");
+--- a/drivers/usb/typec/ucsi/ucsi_glink.c
++++ b/drivers/usb/typec/ucsi/ucsi_glink.c
+@@ -471,6 +471,11 @@
+ 		ucsi->port_orientation[port] = desc;
+ 	}
+ 
++	/* PMIC GLINK holds wakeup until queued notifications are delivered. */
++	ret = devm_device_init_wakeup(dev);
++	if (ret)
++		return ret;
++
+ 	ucsi->client = devm_pmic_glink_client_alloc(dev, PMIC_GLINK_OWNER_USBC,
+ 						    pmic_glink_ucsi_callback,
+ 						    pmic_glink_ucsi_pdr_notify,

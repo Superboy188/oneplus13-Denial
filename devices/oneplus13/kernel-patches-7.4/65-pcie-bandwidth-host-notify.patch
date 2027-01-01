@@ -1,0 +1,168 @@
+PCI: Notify host bridges of standard link bandwidth events in a thread
+
+Let host drivers refresh OPP/ICC constraints after autonomous speed or
+width changes. Keep register acknowledgement in the primary shared IRQ;
+only hosts with a callback wake its thread. Probe/resume also refresh the
+negotiated state. Synchronize the IRQ at normal suspend before the host
+can enter noirq; free_irq drains it on removal. No workqueue or polling.
+Qualcomm updates only its own root link and serializes with root reset.
+
+--- a/include/linux/pci.h
++++ b/include/linux/pci.h
+@@ -659,6 +659,9 @@
+ 	int (*enable_device)(struct pci_host_bridge *bridge, struct pci_dev *dev);
+ 	void (*disable_device)(struct pci_host_bridge *bridge, struct pci_dev *dev);
+ 	int (*reset_root_port)(struct pci_host_bridge *bridge, struct pci_dev *dev);
++	/* Called by bandwidth notification in sleepable context, with IRQs live. */
++	void (*link_bandwidth_changed)(struct pci_host_bridge *bridge,
++				       struct pci_dev *port);
+ 	void		*release_data;
+ 	unsigned int	ignore_reset_delay:1;	/* For entire hierarchy */
+ 	unsigned int	no_ext_tags:1;		/* No Extended Tags */
+--- a/drivers/pci/pcie/bwctrl.c
++++ b/drivers/pci/pcie/bwctrl.c
+@@ -39,10 +39,12 @@
+  * struct pcie_bwctrl_data - PCIe bandwidth controller
+  * @set_speed_mutex:	Serializes link speed changes
+  * @cdev:		Thermal cooling device associated with the port
++ * @suspended:	Ignore a shared-vector interrupt after notifications stop
+  */
+ struct pcie_bwctrl_data {
+ 	struct mutex set_speed_mutex;
+ 	struct thermal_cooling_device *cdev;
++	bool suspended;
+ };
+ 
+ /* Prevent port removal during Link Speed changes. */
+@@ -186,12 +188,31 @@
+ 				   PCI_EXP_LNKCTL_LBMIE | PCI_EXP_LNKCTL_LABIE);
+ }
+ 
++
++static void pcie_bwnotif_host_update(struct pcie_device *srv)
++{
++	struct pci_host_bridge *host = pci_find_host_bridge(srv->port->bus);
++
++	if (host->link_bandwidth_changed)
++		host->link_bandwidth_changed(host, srv->port);
++}
++
++static irqreturn_t pcie_bwnotif_irq_thread(int irq, void *context)
++{
++	pcie_bwnotif_host_update(context);
++	return IRQ_HANDLED;
++}
++
+ static irqreturn_t pcie_bwnotif_irq(int irq, void *context)
+ {
+ 	struct pcie_device *srv = context;
+ 	struct pci_dev *port = srv->port;
+ 	u16 link_status, events;
+ 	int ret;
++
++	/* PME/AER may still interrupt on this vector during suspend. */
++	if (READ_ONCE(port->link_bwctrl->suspended))
++		return IRQ_NONE;
+ 
+ 	ret = pcie_capability_read_word(port, PCI_EXP_LNKSTA, &link_status);
+ 	if (ret != PCIBIOS_SUCCESSFUL)
+@@ -214,6 +235,10 @@
+ 	 */
+ 	pcie_update_link_speed(port->subordinate, PCIE_BWCTRL_IRQ);
+ 
++	/* OPP and interconnect providers may sleep. */
++	if (pci_find_host_bridge(port->bus)->link_bandwidth_changed)
++		return IRQ_WAKE_THREAD;
++
+ 	return IRQ_HANDLED;
+ }
+ 
+@@ -246,8 +271,9 @@
+ 	scoped_guard(rwsem_write, &pcie_bwctrl_setspeed_rwsem) {
+ 		port->link_bwctrl = data;
+ 
+-		ret = request_irq(srv->irq, pcie_bwnotif_irq,
+-				  IRQF_SHARED, "PCIe bwctrl", srv);
++		ret = request_threaded_irq(srv->irq, pcie_bwnotif_irq,
++					   pcie_bwnotif_irq_thread, IRQF_SHARED,
++					   "PCIe bwctrl", srv);
+ 		if (ret) {
+ 			port->link_bwctrl = NULL;
+ 			return ret;
+@@ -256,6 +282,7 @@
+ 		pcie_bwnotif_enable(srv);
+ 	}
+ 
++	pcie_bwnotif_host_update(srv);
+ 	pci_dbg(port, "enabled with IRQ %d\n", srv->irq);
+ 
+ 	/* Don't fail on errors. Don't leave IS_ERR() "pointer" into ->cdev */
+@@ -273,6 +300,7 @@
+ 	pcie_cooling_device_unregister(data->cdev);
+ 
+ 	scoped_guard(rwsem_write, &pcie_bwctrl_setspeed_rwsem) {
++		WRITE_ONCE(data->suspended, true);
+ 		pcie_bwnotif_disable(srv->port);
+ 
+ 		free_irq(srv->irq, srv);
+@@ -283,13 +311,18 @@
+ 
+ static int pcie_bwnotif_suspend(struct pcie_device *srv)
+ {
++	WRITE_ONCE(srv->port->link_bwctrl->suspended, true);
+ 	pcie_bwnotif_disable(srv->port);
++	/* Drain a sleeping host update before the host enters noirq suspend. */
++	synchronize_irq(srv->irq);
+ 	return 0;
+ }
+ 
+ static int pcie_bwnotif_resume(struct pcie_device *srv)
+ {
++	WRITE_ONCE(srv->port->link_bwctrl->suspended, false);
+ 	pcie_bwnotif_enable(srv);
++	pcie_bwnotif_host_update(srv);
+ 	return 0;
+ }
+ 
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -276,6 +276,9 @@
+ 	struct qcom_pcie_resources_2_9_0 v2_9_0;
+ };
+ 
++static void qcom_pcie_link_bandwidth_changed(struct pci_host_bridge *bridge,
++					    struct pci_dev *port);
++
+ struct qcom_pcie;
+ 
+ struct qcom_pcie_ops {
+@@ -1527,6 +1530,7 @@
+ 	}
+ 
+ 	pp->bridge->reset_root_port = qcom_pcie_reset_root_port;
++	pp->bridge->link_bandwidth_changed = qcom_pcie_link_bandwidth_changed;
+ 
+ 	return 0;
+ 
+@@ -1840,6 +1844,21 @@
+ 			dev_pm_opp_put(opp);
+ 		}
+ 	}
++}
++
++/* Standard Link Bandwidth Notification runs this in sleepable context. */
++static void qcom_pcie_link_bandwidth_changed(struct pci_host_bridge *bridge,
++					    struct pci_dev *port)
++{
++	struct qcom_pcie *pcie = dev_get_drvdata(bridge->dev.parent);
++
++	/* Switch downstream ports do not describe this host's physical link. */
++	if (port->bus != bridge->bus)
++		return;
++
++	mutex_lock(&pcie->reset_lock);
++	qcom_pcie_icc_opp_update(pcie);
++	mutex_unlock(&pcie->reset_lock);
+ }
+ 
+ static int qcom_pcie_set_max_opp(struct device *dev)

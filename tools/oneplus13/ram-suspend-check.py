@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Prepare, enter and inspect one RTC-woken deep suspend in a RAM session."""
+"""Prepare, enter and inspect one RTC-woken s2idle cycle in a RAM session."""
 
 import argparse
 import array
@@ -54,13 +54,15 @@ def protected():
         subprocess.run(["systemctl", "is-active", "--quiet", unit], check=True, timeout=4)
 
 
-def prepare(seconds, sleep_mode="deep"):
+def prepare(seconds, sleep_mode="s2idle"):
     protected()
+    if sleep_mode != "s2idle":
+        raise ValueError("Only s2idle is supported")
     if not 5 <= seconds <= 20:
         raise ValueError("Suspend duration must stay between 5 and 20 seconds, below the 32-second recovery watchdog")
     states = read(POWER_STATE).split()
-    if "mem" not in states:
-        raise ValueError("System memory suspend is unavailable")
+    if "freeze" not in states:
+        raise ValueError("Direct s2idle entry is unavailable")
     modes = read(MEM_SLEEP)
     mode_names = [value.strip("[]") for value in modes.split()]
     if sleep_mode not in mode_names:
@@ -85,7 +87,7 @@ def prepare(seconds, sleep_mode="deep"):
         raise ValueError("RTC alarm readback mismatch")
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     result = {
-        "scope": "ONEPLUS13_RAM_RTC_DEEP_SUSPEND",
+        "scope": "ONEPLUS13_RAM_RTC_S2IDLE",
         "mode": "prepare",
         "pass": True,
         "power_states": states,
@@ -106,8 +108,10 @@ def prepare(seconds, sleep_mode="deep"):
 def enter():
     protected()
     result = json.loads(read(STATE / "result.json"))
-    if result.get("mode") != "prepare" or result.get("pass") is not True:
-        raise ValueError("Suspend must be prepared first")
+    if (result.get("mode") != "prepare" or result.get("pass") is not True
+            or result.get("sleep_mode") != "s2idle"
+            or result.get("scope") != "ONEPLUS13_RAM_RTC_S2IDLE"):
+        raise ValueError("s2idle must be prepared first")
     alarm = int(read(RTC / "wakealarm"))
     if alarm <= int(read(RTC / "since_epoch")) + 2:
         raise ValueError("RTC wake deadline is too close or already expired")
@@ -140,7 +144,8 @@ def enter():
         result["watchdog_armed_before_suspend"] = True
         write_result(result)
         with POWER_STATE.open("w", encoding="ascii") as stream:
-            stream.write("mem")
+            # Unlike mem, freeze cannot follow a concurrent mem_sleep change.
+            stream.write("freeze")
             stream.flush()
     finally:
         if fd is not None:
@@ -212,7 +217,7 @@ def main():
         "--mode", choices=("prepare", "enter", "inspect", "cleanup"), required=True
     )
     parser.add_argument(
-        "--sleep-mode", choices=("s2idle", "deep"), default="deep"
+        "--sleep-mode", choices=("s2idle",), default="s2idle"
     )
     parser.add_argument("--seconds", type=int, default=15)
     args = parser.parse_args()

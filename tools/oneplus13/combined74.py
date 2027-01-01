@@ -86,6 +86,18 @@ def cpu_trips(zone):
             critical: (b'critical\0', 115000, 0)}
 
 
+def gpu_zones():
+    for i in range(8):
+        yield f'/thermal-zones/gpuss{i}-thermal', i + 1
+
+
+def gpu_trips(zone):
+    name = zone.rsplit('/', 1)[-1].removesuffix('-thermal')
+    return {name + '-alert0': (b'passive\0', 95000, 5000),
+            name + '-hot': (b'hot\0', 105000, 5000),
+            name + '-critical': (b'critical\0', 115000, 0)}
+
+
 def usb_links():
     for port, controller in enumerate((USB, PHY, USBSS)):
         yield f'{PORTS}/port@{port}/endpoint', controller + '/ports/port@0/endpoint'
@@ -117,11 +129,10 @@ def inspect(blob):
     for cpu in (0, 0x100, 0x200, 0x300, 0x400, 0x500, 0x10000, 0x10100):
         path = f'/cpus/cpu@{cpu:x}'
         require(cells(nodes[path]['capacity-dmips-mhz']) == [1024], path)
-    for zone, leader in cpu_zones():
+    def check_zone(zone, leader, trips, names, wall_minimum):
         active(zone)
         require(cells(nodes[zone]['polling-delay-passive']) == [250] and
                 nodes[zone]['critical-action'] == b'shutdown\0', zone)
-        trips = cpu_trips(zone)
         for parent, expected in (('trips', trips), ('cooling-maps', ('map0', 'map1'))):
             prefix = f'{zone}/{parent}/'
             require({p[len(prefix):] for p in nodes if p.startswith(prefix)} == set(expected), prefix)
@@ -131,11 +142,20 @@ def inspect(blob):
             require(nodes[trip]['type'] == kind and
                     cells(nodes[trip]['temperature']) == [temp] and
                     cells(nodes[trip]['hysteresis']) == [hyst], trip)
-        for index, (name, minimum) in enumerate((('cpu-passive', 0xffffffff), ('trip-point0', 15))):
+        for index, name in enumerate(names):
+            minimum = wall_minimum if index else 0xffffffff
             mapping = f'{zone}/cooling-maps/map{index}'
             active(mapping)
             link(mapping, 'trip', zone + '/trips/' + name)
             link(mapping, 'cooling-device', leader, minimum, 0xffffffff)
+
+    for zone, leader in cpu_zones():
+        check_zone(zone, leader, cpu_trips(zone), ('cpu-passive', 'trip-point0'), 15)
+    for zone, sensor in gpu_zones():
+        link(zone, 'thermal-sensors', '/soc@0/thermal-sensor@c22a000', sensor)
+        require(cells(nodes[zone].get('polling-delay', bytes(4))) == [0], zone)
+        trips = gpu_trips(zone)
+        check_zone(zone, '/soc@0/gpu@3d00000', trips, tuple(trips)[:2], 0xffffffff)
 
     require(cells(nodes['/']['qcom,msm-id']) == [0x0100026a, 0x20000] and
             cells(nodes['/']['qcom,board-id']) == [0, 0], '/')
@@ -362,9 +382,9 @@ def verify(blob):
     controls.extend((f'{FLASH}/led-{i}', key) for i in range(2) for key in
                     ('led-sources', 'led-max-microamp', 'flash-max-microamp', 'flash-max-timeout-us'))
     controls.append(('/cpus/cpu@10100', 'capacity-dmips-mhz'))
-    for zone, _ in cpu_zones():
+    for zone, _ in (*cpu_zones(), *gpu_zones()):
         controls.extend((zone, prop) for prop in ('polling-delay-passive', 'critical-action'))
-        for trip in cpu_trips(zone):
+        for trip in (gpu_trips(zone) if '/gpuss' in zone else cpu_trips(zone)):
             controls.extend((zone + '/trips/' + trip, prop)
                             for prop in ('type', 'temperature', 'hysteresis'))
         for index in (0, 1):
@@ -395,7 +415,7 @@ def verify(blob):
             continue
         raise ValueError(f'Invalid property accepted: {path}/{key}')
     return {'hardware_tested': False, 'boot_ready': False, 'negative_controls': len(controls) + 7,
-            'scope': 'CPU 95/105/115 C, AA569, S3910, Adreno, WLAN, BT, ADSP, AW88461, WCD9395, AK09970, PMIH0108 (disabled), NFC, IR, Iris, PM8550 flash, PMIC GLINK, PCIe, DP, USBSS and eUSB2 DT wiring'}
+            'scope': 'CPU and GPU 95/105/115 C, AA569, S3910, Adreno, WLAN, BT, ADSP, AW88461, WCD9395, AK09970, PMIH0108 (disabled), NFC, IR, Iris, PM8550 flash, PMIC GLINK, PCIe, DP, USBSS and eUSB2 DT wiring'}
 
 
 if __name__ == '__main__':

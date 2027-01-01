@@ -1,0 +1,72 @@
+interconnect: qcom: sm8750: Report cached BCM votes during noirq debugging
+
+Use the existing PM debug switch to compare active, wake and sleep votes
+on the two sides of s2idle. These samples describe individual providers,
+not an atomic snapshot or an acknowledgement from firmware.
+
+--- a/drivers/interconnect/qcom/sm8750.c
++++ b/drivers/interconnect/qcom/sm8750.c
+@@ -9,6 +9,7 @@
+ #include <linux/interconnect-provider.h>
+ #include <linux/module.h>
+ #include <linux/of_platform.h>
++#include <linux/suspend.h>
+ #include <dt-bindings/interconnect/qcom,sm8750-rpmh.h>
+ 
+ #include "bcm-voter.h"
+@@ -1509,11 +1510,55 @@
+ };
+ MODULE_DEVICE_TABLE(of, qnoc_of_match);
+ 
++#ifdef CONFIG_PM_SLEEP_DEBUG
++/* Software aggregates only. Do not read or wake hardware from noirq. */
++static int qnoc_dump_votes(struct device *dev, const char *phase)
++{
++	struct qcom_icc_provider *qp = dev_get_drvdata(dev);
++	int i;
++
++	if (!pm_debug_messages_should_print())
++		return 0;
++
++	for (i = 0; i < qp->num_bcms; i++) {
++		const struct qcom_icc_bcm *bcm = qp->bcms[i];
++
++		pm_pr_dbg("%s %s BCM %s active=%llu/%llu wake=%llu/%llu sleep=%llu/%llu\n",
++			  dev_name(dev), phase, bcm->name,
++			  READ_ONCE(bcm->vote_x[QCOM_ICC_BUCKET_AMC]),
++			  READ_ONCE(bcm->vote_y[QCOM_ICC_BUCKET_AMC]),
++			  READ_ONCE(bcm->vote_x[QCOM_ICC_BUCKET_WAKE]),
++			  READ_ONCE(bcm->vote_y[QCOM_ICC_BUCKET_WAKE]),
++			  READ_ONCE(bcm->vote_x[QCOM_ICC_BUCKET_SLEEP]),
++			  READ_ONCE(bcm->vote_y[QCOM_ICC_BUCKET_SLEEP]));
++	}
++	return 0;
++}
++
++static int qnoc_suspend_noirq(struct device *dev)
++{
++	return qnoc_dump_votes(dev, "suspend");
++}
++
++static int qnoc_resume_noirq(struct device *dev)
++{
++	return qnoc_dump_votes(dev, "resume");
++}
++
++static const struct dev_pm_ops qnoc_pm_ops = {
++	.suspend_noirq = qnoc_suspend_noirq,
++	.resume_noirq = qnoc_resume_noirq,
++};
++#endif
++
+ static struct platform_driver qnoc_driver = {
+ 	.probe = qcom_icc_rpmh_probe,
+ 	.remove = qcom_icc_rpmh_remove,
+ 	.driver = {
+ 		.name = "qnoc-sm8750",
++#ifdef CONFIG_PM_SLEEP_DEBUG
++		.pm = &qnoc_pm_ops,
++#endif
+ 		.of_match_table = qnoc_of_match,
+ 		.sync_state = icc_sync_state,
+ 	},

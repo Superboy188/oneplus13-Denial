@@ -281,6 +281,14 @@
 				"TX SWR_INPUT2", "ADC3_OUTPUT",
 				"TX SWR_INPUT3", "ADC4_OUTPUT";
 
+		displayport-0-dai-link {
+			link-name = "DisplayPort0 Playback";
+			convert-sample-format = "s24_le";
+			cpu { sound-dai = <&q6apmbedai DISPLAY_PORT_RX_0>; };
+			codec { sound-dai = <&mdss_dp0>; };
+			platform { sound-dai = <&q6apm>; };
+		};
+
 		wcd-capture-dai-link {
 			link-name = "WCD Capture";
 			convert-rate = <48000>;
@@ -529,3 +537,7 @@
 	qcom,squelch-detector-bp = <(-2000)>;
 	qcom,tune-usb2-preem = /bits/ 8 <0x4>;
 };
+
+/* RTC counter writes are owned by another EE on PJZ110.
+ * Retain standard read/alarm support; do not guess a persistent SDAM cell.
+ */
