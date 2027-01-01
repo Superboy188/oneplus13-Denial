@@ -1,5 +1,13 @@
 # 一加 13 硬件解码对照记录
 
+## 2026-12-31　#34：发行版原包保留，独立对照通过
+
+负预滚 PTS 的 timeval 归一化和裸流缺失 PTS 的表达属于 FFmpeg。内核不能从合法的零时间戳反推它是不是占位值。Iris 的内核补丁与 FFmpeg 的发布周期分开。用户只授权独立 RAM 对照。发行版 2:9.1-4 主程序前后 SHA256 均为 `1a336ba284005b9f66940230e82832d15a8b29dd4051ad79ebde8c5a49a9cfc9`。
+
+对干净 9.1 依次应用 [负 PTS](../../tools/oneplus13/video-draft/ffmpeg-9.1-v4l2-pts.patch) 和 [裸流与输入就绪](../../tools/oneplus13/video-draft/ffmpeg-9.1-v4l2-decode.patch)，不要叠加旧 source-change 实验。H.264、HEVC 的 MKV 从头及输入侧跳到 2.5、6、6.3 秒，原包各为 300/240/149/120 帧，对照各为 300/225/120/111，合计 1512 帧 PTS 和 NV12 SHA256 均符合软件参考。裸流原包默认只出 3 帧，独立版恢复 16 和 90 帧，另有 24×90 帧通过。旧断言本轮原包也未复现。未证明混合 PTS、同一播放会话拖动、动态尺寸或长片能耗。原包可在特定命令中使用 -copyts（保留时基）、输出侧 -ss（解码前段）或裸流 -fps_mode passthrough，不是全局修复。
+
+复核 [FFmpeg 发布页](https://ffmpeg.org/download.html) 和 Forgejo：9.1 于 2026-10-24 切分支、11-20 发布。高通 [#24328](https://code.ffmpeg.org/FFmpeg/FFmpeg/pulls/24328) 11-03 进入主干，修的是编码输入对齐。主干 [v4l2_buffers.c](https://code.ffmpeg.org/FFmpeg/FFmpeg/src/branch/master/libavcodec/v4l2_buffers.c) 仍直接取负余数。[#24742](https://code.ffmpeg.org/FFmpeg/FFmpeg/pulls/24742) 已关闭未合入；[#24887](https://code.ffmpeg.org/FFmpeg/FFmpeg/pulls/24887)、[#25012](https://code.ffmpeg.org/FFmpeg/FFmpeg/pulls/25012)、[#26507](https://code.ffmpeg.org/FFmpeg/FFmpeg/pulls/26507)、[#27168](https://code.ffmpeg.org/FFmpeg/FFmpeg/pulls/27168) 仍开放。最后一项第四个改动与包滞留时 EAGAIN 有交集，不能代替两项本地处理。未向上游提交本地候选，无发布日期。现场证据：out/port74/iris34/final34/{ab2,raw2,repeat}-*.log；上游查询存档在上级目录。
+
 ## 2026-12-29　#26 已引导，发行版 FFmpeg 输入跳转仍失败
 
 > 用户明确要求保留发行版原包。只用原包验收，优先检查 Linux 标准接口、内核和设备树。不得自行修改、替换或临时绑定用户态组件。遇到专用实现、兼容层、写死逻辑或性能代价，先说明并等用户决定。以下实验结果不计入验收。
