@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Decoupled standard-Linux initramfs for OnePlus 13 (SM8750).
 # Works with any clean Ubuntu / Arch Linux ARM / Denial Mobile rootfs (ext4 or
-# RAMOS squashfs) without rootfs-kernel hash locks or modprobe blacklists.
+# RAMOS squashfs). Only explicitly paired RAM builds pin a squashfs digest.
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 
 mount -t devtmpfs devtmpfs /dev || exit 1
@@ -17,12 +17,14 @@ mount -t configfs configfs /sys/kernel/config
 echo 'ONEPLUS13_STANDARD_INIT_STARTED'
 
 ram_mode=0
+ram_verify=0
 ram_port=8000
 power_key_long=poweroff
 root_spec='PARTLABEL=linux_rootfs'
 for arg in $(cat /proc/cmdline); do
     case "$arg" in
         oneplus13.ram=1) ram_mode=1 ;;
+        oneplus13.ram_verify=1) ram_verify=1 ;;
         oneplus13.ram_port=8013) ram_port=8013 ;;
         oneplus13.ram_port=8014) ram_port=8014 ;;
         oneplus13.ram_port=8015) ram_port=8015 ;;
@@ -73,7 +75,13 @@ setup_usb() {
 
 rescue_shell() {
     echo "ONEPLUS13_STANDARD_RESCUE: $1"
-    dmesg > /run/evidence/dmesg.txt 2>/dev/null || true
+    if [ "$ram_mode" = 1 ]; then
+        # Keep the USB rescue endpoint; do not export a device log or digest.
+        protect_storage_ro
+        printf '%s\n' "$1" > /run/evidence/status.txt
+    else
+        dmesg > /run/evidence/dmesg.txt 2>/dev/null || true
+    fi
     setup_usb || true
     httpd -p 172.16.13.1:8080 -h /run/evidence 2>/dev/null || true
     while :; do sleep 60; done
@@ -173,6 +181,17 @@ enable_standard_udev() {
     fi
 }
 
+# The expected digest comes from the boot image, never from HTTP.
+verify_ram_rootfs() {
+    local expected actual
+    [ "$(stat -c %s /ram-rootfs.sha256)" = 65 ] || return 1
+    read -r expected < /ram-rootfs.sha256 || return 1
+    [ "${#expected}" = 64 ] || return 1
+    case "$expected" in *[!0-9a-f]*) return 1 ;; esac
+    actual=$(sha256sum "$1") || return 1
+    [ "${actual%% *}" = "$expected" ]
+}
+
 # Download straight into tmpfs. Only retry while the USB host is coming up.
 fetch_ram_rootfs() {
     local url="$1" dest="$2" headers="$2.headers" attempt=0
@@ -214,6 +233,12 @@ if [ "$ram_mode" = 1 ]; then
     fetch_ram_rootfs "http://172.16.13.2:$ram_port/rootfs.squashfs" "$image" ||
         rescue_shell "RAM rootfs transfer failed or incomplete. Check serve-rootfs.py and Content-Length"
 
+    if [ "$ram_verify" = 1 ] || [ -e /ram-rootfs.sha256 ]; then
+        if ! verify_ram_rootfs "$image"; then
+            rm -f "$image"
+            rescue_shell "RAM rootfs integrity check failed"
+        fi
+    fi
     verify_ram_storage || rescue_shell "Cannot confirm read-only storage"
     mkdir -p /run/rootfs.ro /run/rootfs.rw /run/rootfs.wk
     mount -t squashfs -o ro,loop "$image" /run/rootfs.ro || rescue_shell "Failed to mount squashfs"

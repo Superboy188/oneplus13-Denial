@@ -13,7 +13,14 @@ packages=$(cat "$device/arch/packages.txt")
 if [[ ${1:-} != --finish ]]; then
     [[ ${1:-} == --download ]] || { echo "Offline by default. Use --finish with staged packages or --download with OP13_DIRECT_IFACE and OP13_MIRROR_IP."; exit 2; }
 fi
-: "${OP13_LOCAL_PIN:?Set OP13_LOCAL_PIN for local RAM unlock}"
+: "${OP13_UNLOCK_FILE:?Set OP13_UNLOCK_FILE to an absolute private RAM unlock file}"
+[[ $OP13_UNLOCK_FILE = /* && -f $OP13_UNLOCK_FILE && ! -L $OP13_UNLOCK_FILE && -s $OP13_UNLOCK_FILE ]] || {
+    echo "RAM unlock file must be an absolute, nonempty regular file, not a symlink" >&2; exit 1;
+}
+unlock_mode=$(stat -c '%a' -- "$OP13_UNLOCK_FILE")
+[[ $(stat -c '%u' -- "$OP13_UNLOCK_FILE") == "$EUID" ]] && (( (8#$unlock_mode & 077) == 0 )) || {
+    echo "RAM unlock file must belong to the current user and deny group/other access" >&2; exit 1;
+}
 if [[ $1 == --download ]]; then
     iface=${OP13_DIRECT_IFACE:?Set the physical network interface}
     address=${OP13_MIRROR_IP:?Set the real IPv4 address of the HTTPS mirror}
@@ -90,9 +97,10 @@ mkdir -m700 -p private
 if [[ ! -f private/id_ed25519 ]]; then
     ssh-keygen -q -t ed25519 -N '' -C op13-arch -f private/id_ed25519
 fi
-# Local RAM test account only. SSH still requires a key.
-(umask 077; printf '%s\n' "${OP13_LOCAL_PIN}" >private/unlock)
-openssl passwd -6 -stdin <private/unlock | python3 -c '
+# Local RAM test account only. Read the secret from its private input file;
+# do not place it in the environment, command line or served root directory.
+# SSH still requires a key.
+openssl passwd -6 -stdin <"$OP13_UNLOCK_FILE" | python3 -c '
 import pathlib,sys
 p=pathlib.Path("root/etc/shadow")
 lines=p.read_text().splitlines()
@@ -107,7 +115,9 @@ echo 'superboy ALL=(ALL:ALL) ALL' >sudo-rule
 install -m440 sudo-rule root/etc/sudoers.d/10-superboy
 install -Dm644 private/id_ed25519.pub root/etc/ssh/authorized_keys/superboy
 cat >root/etc/ssh/sshd_config.d/10-oneplus13.conf <<'CFG'
-ListenAddress 172.16.13.1
+ListenAddress 0.0.0.0
+PubkeyAuthentication yes
+AuthenticationMethods publickey
 AllowUsers superboy
 PermitRootLogin no
 PasswordAuthentication no
@@ -132,17 +142,14 @@ CFG
 printf '[PStore]\nStorage=external\nUnlink=no\n' >root/etc/systemd/pstore.conf.d/10-ram.conf
 printf '[keyfile]\nunmanaged-devices=mac:02:13:00:00:00:01\n' > root/etc/NetworkManager/conf.d/80-ram-usb.conf
 cp "$device/desktop/90-oneplus13-wifi-identity.conf" root/etc/NetworkManager/conf.d/
-install -Dm644 "$device/desktop/oneplus13-auto-otg.service" root/usr/lib/systemd/system/oneplus13-auto-otg.service
-for name in auto-otg ram-usb-role-check; do
-    install -Dm755 "$repo/tools/oneplus13/$name.py" "root/usr/libexec/oneplus13-$name.py"
-done
+install -Dm755 "$repo/tools/oneplus13/ram-usb-role-check.py" root/usr/libexec/oneplus13-ram-usb-role-check.py
 cp -a "$device/qualified-data/firmware/." root/usr/lib/firmware/
 install -Dm644 "$device/audio/aw88461_acf.bin" root/usr/lib/firmware/awinic/oneplus13/aw88461_acf.bin
 tplg=usr/lib/firmware/qcom/sm8750/OnePlus13-Audio-Probe-tplg.bin
 unsquashfs -cat "$repo/op13ubt/rootfs.squashfs" "$tplg" > "root/$tplg"
 echo "22672b87e08bd51cc7e6cff5130d71a43222ee1994f1ef959d526505fdce8261  root/$tplg" | sha256sum -c
 install -Dm644 "$device/audio/OnePlus13-Audio-Probe.conf" root/usr/share/alsa/ucm2/conf.d/sm8750/OnePlus13-Audio-Probe.conf
-install -Dm644 "$device/audio/HiFi.conf" root/usr/share/alsa/ucm2/Qualcomm/sm8750/OnePlus13/HiFi.conf
+bash "$repo/tools/oneplus13/install-native-desktop.sh" root
 # UCM sets up the DSP route before PCM probing. Use stock WirePlumber policy.
 # Migrate --finish trees only when the file matches our previous generated rule.
 legacy=root/etc/wireplumber/wireplumber.conf.d/95-oneplus13-desktop-audio.conf
@@ -163,7 +170,7 @@ ExecStart=/usr/bin/update-ca-trust
 [Install]
 WantedBy=multi-user.target
 CFG
-unshare -Ur systemctl --root="$PWD/root" enable systemd-userdbd.socket sddm NetworkManager sshd systemd-pstore systemd-timesyncd oneplus13-auto-otg oneplus13-arch-keyring
+unshare -Ur systemctl --root="$PWD/root" enable systemd-userdbd.socket sddm NetworkManager sshd systemd-pstore systemd-timesyncd oneplus13-arch-keyring
 unshare -Ur systemctl --root="$PWD/root" set-default graphical.target
 unshare -Ur systemctl --root="$PWD/root" --global enable pipewire.socket pipewire-pulse.socket wireplumber
 run kwin_wayland --version

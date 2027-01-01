@@ -106,7 +106,7 @@ def main():
 
     nonce = secrets.token_hex(12)
     ram_cmdline = (
-        "rdinit=/init panic=15 oneplus13.desktop=1 "
+        "rdinit=/init panic=15 mem_sleep_default=s2idle oneplus13.desktop=1 "
         "oneplus13.usb_host_probe=1 qcom_battmgr.oneplus13_otg_auto=1 "
         "oneplus13.first_user_audio=1 oneplus13.session=" + nonce
     )

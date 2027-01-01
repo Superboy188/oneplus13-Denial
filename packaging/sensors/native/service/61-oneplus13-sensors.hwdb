@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: MIT
+# SSC reports device-frame acceleration (+Y when upright); the proxy expects -Y.
+# Keep +Z for face-up tilt. Do not repeat the chip's -X,+Y,-Z registry orient.
+# Four physical orientations remain a native32 acceptance requirement.
+sensor:modalias:platform:oneplus,dodge:fastrpc-adsp-secure
+ ACCEL_MOUNT_MATRIX=-1,0,0;0,-1,0;0,0,1

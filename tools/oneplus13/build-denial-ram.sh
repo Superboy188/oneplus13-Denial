@@ -72,10 +72,7 @@ run update-mime-database /usr/share/mime
 # Refresh UCM on a reused stage as well as on a new installation.
 install -Dm644 "$repo/devices/oneplus13/audio/OnePlus13-Audio-Probe.conf" \
     root/usr/share/alsa/ucm2/conf.d/sm8750/OnePlus13-Audio-Probe.conf
-install -Dm644 "$repo/devices/oneplus13/audio/HiFi.conf" \
-    root/usr/share/alsa/ucm2/Qualcomm/sm8750/OnePlus13/HiFi.conf
-install -Dm644 "$repo/devices/oneplus13/arch/system-suspend.desktop" root/usr/share/applications/system-suspend.desktop
-run desktop-file-validate /usr/share/applications/system-suspend.desktop
+bash "$repo/tools/oneplus13/install-native-desktop.sh" root
 install -Dm755 "$repo/devices/oneplus13/arch/battery-details.py" root/usr/bin/oneplus13-battery-details
 install -Dm644 "$repo/devices/oneplus13/arch/battery-details.desktop" root/usr/share/applications/battery-details.desktop
 run desktop-file-validate /usr/share/applications/battery-details.desktop
@@ -103,12 +100,6 @@ unshare -Ur systemctl --root="$PWD/root" enable bluetooth.service
 for file in regulatory.db regulatory.db.p7s; do
     test -s "root/usr/lib/firmware/$file"
 done
-# Install policy with the system it belongs to, never overmount a running helper.
-install -Dm755 "$repo/tools/oneplus13/auto-otg.py" root/usr/libexec/oneplus13-auto-otg.py
-install -Dm644 "$repo/devices/oneplus13/desktop/oneplus13-auto-otg.service" \
-    root/usr/lib/systemd/system/oneplus13-auto-otg.service
-install -Dm644 "$repo/devices/oneplus13/arch/otg-restart.conf" \
-    root/etc/systemd/system/oneplus13-auto-otg.service.d/10-restart-on-resume.conf
 install -Dm644 "$repo/devices/oneplus13/arch/denial-power.conf" \
     root/etc/systemd/logind.conf.d/80-oneplus13-standard-power.conf
 printf 'CHASSIS=handset\n' >root/etc/machine-info

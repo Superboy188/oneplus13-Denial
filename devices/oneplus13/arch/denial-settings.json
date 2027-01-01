@@ -1,4 +1,14 @@
 {
+  "power": {
+    "idleSuspendEnabled": false,
+    "onBattery": {
+      "idleDpmsTimeoutSeconds": 30,
+      "idleSuspendEnabled": false
+    }
+  },
+  "osk": {
+    "resizeApps": true
+  },
   "appearance": {
     "shellScales": {
       "DSI-1": 0.85

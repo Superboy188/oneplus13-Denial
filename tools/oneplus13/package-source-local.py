@@ -367,7 +367,7 @@ def main():
     packed=gzip.compress(make_cpio([(n,e['mode'],e['data'],e['major'],e['minor']) for n,e in sorted(files.items())]),mtime=0)
     (out/'initramfs-desktop.cpio.gz').write_bytes(packed)
     nonce=secrets.token_hex(12)
-    cmdline='rdinit=/init panic=15 oneplus13.desktop=1 oneplus13.rootfs.sha256='+sha256(image_rootfs)+' oneplus13.rootfs.bytes='+str(image_rootfs.stat().st_size)+' oneplus13.session='+nonce
+    cmdline='rdinit=/init panic=15 mem_sleep_default=s2idle oneplus13.desktop=1 oneplus13.rootfs.sha256='+sha256(image_rootfs)+' oneplus13.rootfs.bytes='+str(image_rootfs.stat().st_size)+' oneplus13.session='+nonce
     nfc=import_module('nfc-dtb')
     nfc_blob,nfc_report=nfc.derive((private/'calibrated.dtb').read_bytes())
     (out/'nfc-dtb-review.json').write_text(json.dumps(nfc_report,indent=2)+'\n')

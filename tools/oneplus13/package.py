@@ -84,7 +84,7 @@ def main():
     mkboot = cache / 'mkbootimg/mkbootimg.py'
     if sha256(mkboot) != mk['sha256']:
         raise SystemExit('mkbootimg script checksum mismatch')
-    cmdline = 'rdinit=/init panic=15 oneplus13.watchdog=300'
+    cmdline = 'rdinit=/init panic=15 mem_sleep_default=s2idle oneplus13.watchdog=300'
     subprocess.run(['python3', str(mkboot), '--header_version', '2',
                     '--pagesize', '4096', '--base', '0',
                     '--kernel_offset', '0x00008000', '--ramdisk_offset', '0x01000000',

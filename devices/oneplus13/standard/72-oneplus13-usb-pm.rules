@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Coldplug of the already bound controller, or a later driver bind. Keep the
+# DWC3 autosuspend delay and let the driver arbitrate connected gadgets/hosts.
+ACTION=="add|bind", SUBSYSTEM=="platform", KERNEL=="a600000.usb", DRIVER=="dwc3-qcom", ENV{OF_COMPATIBLE_0}=="qcom,sm8750-dwc3", TEST=="power/control", ATTR{power/control}="auto"

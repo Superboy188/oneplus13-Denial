@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# The system provisions the handset user in video. Keep logind's LIRC ACL too.
+SUBSYSTEM=="lirc", KERNEL=="lirc[0-9]*", DRIVERS=="ir-dodge-spi", GROUP="video", MODE="0660", TAG+="uaccess"
+
+# LED flash attributes are sysfs files, not device nodes. Only touch PM8550 LEDs.
+ACTION!="add", GOTO="oneplus13_flash_end"
+SUBSYSTEM!="leds", GOTO="oneplus13_flash_end"
+KERNEL=="white:flash-[01]", DRIVERS=="leds-qcom-flash", TEST=="flash_strobe", \
+  RUN+="/usr/bin/chgrp video /sys%p/flash_brightness /sys%p/flash_timeout /sys%p/flash_strobe /sys%p/brightness", \
+  RUN+="/usr/bin/chmod g+w /sys%p/flash_brightness /sys%p/flash_timeout /sys%p/flash_strobe /sys%p/brightness"
+LABEL="oneplus13_flash_end"

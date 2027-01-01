@@ -79,6 +79,18 @@ int main(void) {
         self.assertEqual(before, {f: (f.stat().st_mtime_ns, f.read_bytes())
                                   for f in self.meta.rglob('*') if f.is_file()})
 
+    def test_unsafe_optional_group_is_absent_from_view_and_index(self):
+        self.index.write_bytes(b'camera\nalsps_test\nDIR\n')
+        camera = self.groups / 'camera'
+        for data in (b'private-marker\0', b'{"Serial":"private-marker"}', b'\\u0073erial'):
+            camera.write_bytes(data)
+            self.stage(True)
+            self.assertFalse((self.out / 'sensors/registry/camera').exists())
+            self.assertEqual((self.out / 'sensors' / self.index.name).read_bytes(), b'alsps_test\nDIR\n')
+        camera.unlink()
+        camera.symlink_to('alsps_test')
+        self.stage(False)
+
     def test_no_aliases_or_missing_calibration(self):
         self.als.unlink()
         self.stage(False)

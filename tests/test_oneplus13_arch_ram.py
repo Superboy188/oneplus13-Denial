@@ -47,11 +47,13 @@ class ArchRam(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("not allowed with argument", result.stderr)
 
-    def test_denial_sleep_entry_uses_logind(self):
+    def test_ram_desktop_disables_sleep(self):
         import configparser
         entry = configparser.ConfigParser(interpolation=None)
-        entry.read(REPO / "devices/oneplus13/arch/system-suspend.desktop")
-        self.assertEqual(entry["Desktop Entry"]["Exec"], "/usr/bin/systemctl suspend")
+        entry.read(REPO / "devices/oneplus13/arch/ram-sleep.conf")
+        for key in ('AllowSuspend', 'AllowHibernation', 'AllowHybridSleep', 'AllowSuspendThenHibernate'):
+            self.assertFalse(entry['Sleep'].getboolean(key, fallback=True))
+        self.assertFalse((REPO / 'devices/oneplus13/arch/system-suspend.desktop').exists())
 
     def test_denial_power_policy(self):
         import configparser
@@ -61,7 +63,7 @@ class ArchRam(unittest.TestCase):
         self.assertIn("root/etc/systemd/logind.conf.d/80-oneplus13-standard-power.conf", build)
         config = configparser.ConfigParser()
         config.read(REPO / "devices/oneplus13/arch/denial-power.conf")
-        for key in ("HandlePowerKey", "HandlePowerKeyLongPress"):
+        for key in ("HandlePowerKey", "HandlePowerKeyLongPress", "HandleSuspendKey"):
             self.assertEqual(config["Login"][key], "ignore")
 
     def test_denial_portrait_desktop_fits_internal_panel(self):

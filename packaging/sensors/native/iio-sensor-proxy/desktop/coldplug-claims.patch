@@ -1,0 +1,160 @@
+Subject: [PATCH] proxy: handle claims during cancellable coldplug discovery
+
+Initialize pending requests before discovery, start preclaimed sensors,
+complete released claims and broadcast availability to observers.
+Applies to the paired shutdown series.
+
+--- a/src/iio-sensor-proxy.c
++++ b/src/iio-sensor-proxy.c
+@@ -340,6 +340,41 @@
+ 				       props_changed, NULL);
+ }
+ 
++/* Availability is public, unlike readings sent only to claimants. A
++ * restarted proxy must let observers discover sensors before they claim.
++ */
++static void
++send_dbus_availability_event (SensorData *data, PropertiesMask mask)
++{
++	static const struct {
++		PropertiesMask mask;
++		DriverType type;
++		const char *name;
++	} properties[] = {
++		{ PROP_HAS_ACCELEROMETER, DRIVER_TYPE_ACCEL, "HasAccelerometer" },
++		{ PROP_HAS_AMBIENT_LIGHT, DRIVER_TYPE_LIGHT, "HasAmbientLight" },
++		{ PROP_HAS_PROXIMITY, DRIVER_TYPE_PROXIMITY, "HasProximity" },
++		{ PROP_HAS_COMPASS, DRIVER_TYPE_COMPASS, "HasCompass" },
++	};
++	GVariantBuilder builder;
++
++	if (!(mask & (PROP_HAS_ACCELEROMETER | PROP_HAS_AMBIENT_LIGHT |
++	              PROP_HAS_PROXIMITY | PROP_HAS_COMPASS)))
++		return;
++	g_variant_builder_init (&builder, G_VARIANT_TYPE ("a{sv}"));
++	for (guint i = 0; i < G_N_ELEMENTS (properties); i++) {
++		if (mask & properties[i].mask)
++			g_variant_builder_add (&builder, "{sv}", properties[i].name,
++				g_variant_new_boolean (driver_type_exists (data, properties[i].type)));
++	}
++	g_dbus_connection_emit_signal (data->connection, NULL,
++		(mask & PROP_ALL) ? SENSOR_PROXY_DBUS_PATH : SENSOR_PROXY_COMPASS_DBUS_PATH,
++		"org.freedesktop.DBus.Properties", "PropertiesChanged",
++		g_variant_new ("(s@a{sv}@as)",
++			(mask & PROP_ALL) ? SENSOR_PROXY_IFACE_NAME : SENSOR_PROXY_COMPASS_IFACE_NAME,
++			g_variant_builder_end (&builder), g_variant_new_strv (NULL, 0)), NULL);
++}
++
+ static void
+ send_dbus_event (SensorData     *data,
+ 		 PropertiesMask  mask)
+@@ -352,6 +387,8 @@
+ 	g_assert (mask != 0);
+ 	g_assert (data->connection);
+ 	g_assert ((mask & PROP_ALL) == 0 || (mask & PROP_ALL_COMPASS) == 0);
++
++	send_dbus_availability_event (data, mask);
+ 
+ 	/* Make a list of the events each client for each sensor
+ 	 * is interested in */
+@@ -366,6 +403,8 @@
+ 			/* Already have a mask? */
+ 			m = GPOINTER_TO_UINT (g_hash_table_lookup (ht, l->data));
+ 			new_mask = mask & mask_for_sensor_type (i);
++			if (new_mask == 0)
++				continue;
+ 			m |= new_mask;
+ 			g_hash_table_insert (ht, l->data, GUINT_TO_POINTER (m));
+ 		}
+@@ -427,7 +466,23 @@
+ 
+ 	g_hash_table_remove (ht, sender);
+ 
++	/* Release can arrive while the first reading is still pending.  Once
++	 * the last client stops polling, that reading may never arrive.
++	 */
++	GPtrArray *pending = data->sensor_startup_dbus_invocations_delayed[driver_type];
++	for (guint i = pending->len; i > 0; i--) {
++		GDBusMethodInvocation *invocation = g_ptr_array_index (pending, i - 1);
++
++		if (g_strcmp0 (g_dbus_method_invocation_get_sender (invocation), sender) != 0)
++			continue;
++		g_ptr_array_remove_index_fast (pending, i - 1);
++		g_dbus_method_invocation_return_dbus_error (invocation,
++			"net.hadess.SensorProxy.Error.Cancelled",
++			"Sensor released before the first reading");
++	}
++
+ 	if (driver_type_exists (data, driver_type) &&
++	    DEVICE_FOR_TYPE(driver_type) != NULL &&
+ 	    g_hash_table_size (ht) == 0) {
+ 		SensorDevice *sensor_device = DEVICE_FOR_TYPE(driver_type);
+ 		driver_set_polling (sensor_device, FALSE);
+@@ -526,7 +581,8 @@
+ 							   NULL);
+ 		g_hash_table_insert (ht, g_strdup (sender), GUINT_TO_POINTER (watch_id));
+ 
+-		if (driver_type_exists (data, driver_type)) {
++		if (driver_type_exists (data, driver_type) &&
++		    DEVICE_FOR_TYPE(driver_type) != NULL) {
+ 			SensorDevice *sensor_device = DEVICE_FOR_TYPE(driver_type);
+ 
+ 			/* No other clients for this sensor? Start it */
+@@ -746,8 +802,10 @@
+ 	/* Initialize DBus clients hash table before DBus is fully exposed */
+ 	data->client = g_udev_client_new (subsystems);
+ 
+-	for (guint i = 0; i < NUM_SENSOR_TYPES; i++)
++	for (i = 0; i < NUM_SENSOR_TYPES; i++) {
+ 		data->clients[i] = create_clients_hash_table ();
++		data->sensor_startup_dbus_invocations_delayed[i] = g_ptr_array_new ();
++	}
+ 
+ 	data->connection = g_object_ref (connection);
+ }
+@@ -760,6 +818,8 @@
+ 	SensorData *data = user_data;
+ 	guint i;
+ 	gboolean found;
++	PropertiesMask initial = PROP_ALL;
++	PropertiesMask initial_compass = PROP_ALL_COMPASS;
+ 
+ 	found = find_sensors (data->client, data);
+ 	if (g_cancellable_is_cancelled (data->discovery))
+@@ -775,8 +835,6 @@
+ 
+ 		if (g_cancellable_is_cancelled (data->discovery))
+ 			return;
+-
+-		data->sensor_startup_dbus_invocations_delayed[i] = g_ptr_array_new ();
+ 
+ 		if (!driver_type_exists (data, i))
+ 			continue;
+@@ -790,6 +848,14 @@
+ 		}
+ 
+ 		DEVICE_FOR_TYPE(i) = sensor_device;
++		if (g_hash_table_size (data->clients[i]) > 0) {
++			data->sensor_startup_dbus_event_delayed[i] = TRUE;
++			driver_set_polling (sensor_device, TRUE);
++			if (i == DRIVER_TYPE_COMPASS)
++				initial_compass &= ~mask_for_sensor_type (i);
++			else
++				initial &= ~mask_for_sensor_type (i);
++		}
+ 	}
+ 
+ 	if (g_cancellable_is_cancelled (data->discovery))
+@@ -797,8 +863,10 @@
+ 	if (!any_sensors_left (data))
+ 		goto bail;
+ 
+-	send_dbus_event (data, PROP_ALL);
+-	send_dbus_event (data, PROP_ALL_COMPASS);
++	if (initial)
++		send_dbus_event (data, initial);
++	if (initial_compass)
++		send_dbus_event (data, initial_compass);
+ 	return;
+ 
+ bail:

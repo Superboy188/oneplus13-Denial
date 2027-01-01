@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Exercise the standard init download without mounting or accessing devices."""
 import importlib.util
+import hashlib
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer, SimpleHTTPRequestHandler
 import os
@@ -98,6 +99,18 @@ wget() { command wget -t 1 "$@"; }
         self.source.rename(directory / 'rootfs.squashfs')
         self.serve(Static)
         self.fetch('rootfs.squashfs', True)
+
+    def test_paired_image_rejects_equal_length_damage_and_bad_digest(self):
+        code = INIT[INIT.index('verify_ram_rootfs()'):START]
+        code = code.replace('/ram-rootfs.sha256', './digest') + '\nverify_ram_rootfs "$1"'
+        digest = hashlib.sha256(PAYLOAD).hexdigest() + '\n'
+        damaged = bytes([PAYLOAD[0] ^ 1]) + PAYLOAD[1:]
+        for expected, data, ok in [(digest, PAYLOAD, True), (digest, damaged, False),
+                                   ('', PAYLOAD, False), (digest + '\n', PAYLOAD, False)]:
+            self.dest.write_bytes(data)
+            (self.dest.parent / 'digest').write_text(expected)
+            result = subprocess.run(['sh', '-c', code, 'init', self.dest], cwd=self.dest.parent)
+            self.assertEqual(result.returncode == 0, ok)
 
     def test_replaced_source(self):
         self.serve(server.handler(self.source))

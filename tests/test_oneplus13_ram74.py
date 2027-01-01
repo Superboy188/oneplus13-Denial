@@ -127,6 +127,8 @@ class TestRam74(unittest.TestCase):
         self.assertIn('oneplus13.ram=1', args)
         self.assertIn('oneplus13.ram_port=8017', args)
         self.assertIn('oneplus13.native_power_key=1', args)
+        self.assertEqual([a for a in args if a.startswith('mem_sleep_default=')],
+                         ['mem_sleep_default=s2idle'])
         self.assertFalse(any('root=' in a for a in args))
 
     def test_iris_requires_full_frame_and_correct_luma(self):

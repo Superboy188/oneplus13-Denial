@@ -22,25 +22,15 @@ def read_pack(directory=BAT):
             return None
         return value if lo <= value <= hi else None
 
-    # The old PMIC backend exposes the incompatible design capacity.
-    # Do not read either untrusted field on that backend, even when it says 100%.
-    try:
-        (directory / 'charge_full_design').stat()
-    except FileNotFoundError:
-        gauge = directory.is_dir()
-    except OSError:
-        gauge = False
-    else:
-        gauge = False
+    # A DT design capacity can coexist with the firmware gauge.
     return {
         'status': read('status'),
         'percent': number('capacity', 0, 100),
         'temperature_deci_c': number('temp', -500, 1000),
         'voltage_uv': number('voltage_now', 1, 12000000),
         'current_ua': number('current_now', -30000000, 30000000),
-        'cycles': number('cycle_count', 0, 65534) if gauge else None,
-        'soh_percent': number('state_of_health', 1, 100) if gauge else None,
-        'legacy': not gauge,
+        'cycles': number('cycle_count', 0, 65534),
+        'soh_percent': number('state_of_health', 1, 100),
     }
 
 
@@ -52,9 +42,7 @@ def display(data):
     status = {'Full': '已充满', 'Charging': '充电中', 'Discharging': '放电中',
               'Not charging': '未充电'}.get(data['status'], '状态未知')
     note = '双电芯整包读数，循环次数不按电芯数累加。'
-    if data['legacy']:
-        note = '当前内核缺少一加电量计支持，已隐藏未经确认的健康度和循环次数。'
-    elif data['cycles'] is None or data['soh_percent'] is None:
+    if data['cycles'] is None or data['soh_percent'] is None:
         note = '电量计暂未返回有效数据。'
     return [fmt('percent', 1, '%') + '  ·  ' + status,
             fmt('soh_percent', 1, '%'), fmt('cycles', 1, ' 次'),

@@ -23,6 +23,18 @@ REQUIRED = ['ARCH_QCOM', 'ARCH_VEXPRESS', 'BLK_DEV_INITRD', 'RD_GZIP',
             'RC_CORE', 'LIRC']
 
 
+def check_fractional_budget(report):
+    """Keep 7.4 fractional-vote evidence separate from the pinned v1-v3 manifests."""
+    expected = dict(kernel_release='linux-7.4', original_plane_math_unchanged=False,
+                    plane_geometry_fixture='NO_ROTATION_OR_CLIPPING',
+                    actual_plane_split_executed=True, actual_mdp_opp_max_hz=575000000,
+                    fractional_scale_vectors=10360, fractional_dual_pipe_bw=3628800000,
+                    fractional_spr_bw=5336470589, fractional_spr_clock_hz=533647059,
+                    pipe_limit_rounding_boundaries=3417, native_dtb_negative_controls=6)
+    if any(report.get(k) != v for k, v in expected.items()):
+        raise ValueError('Missing or failed fractional DPU budget verification')
+
+
 def check_config(path):
     importlib.import_module('container-kernel').check_config(path.read_text())
     settings = set(path.read_text().splitlines())

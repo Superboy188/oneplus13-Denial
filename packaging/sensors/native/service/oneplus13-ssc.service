@@ -1,13 +1,23 @@
 [Unit]
 Description=OnePlus 13 read-only SSC registry
+Requires=dev-disk-by\x2dpartlabel-persist.device dev-fastrpc\x2dadsp\x2dsecure.device
+After=dev-disk-by\x2dpartlabel-persist.device dev-fastrpc\x2dadsp\x2dsecure.device
 ConditionPathExists=/dev/disk/by-partlabel/persist
 ConditionPathExists=/dev/fastrpc-adsp-secure
 Conflicts=hexagonrpcd.service
 Before=iio-sensor-proxy.service
+StartLimitIntervalSec=60
+StartLimitBurst=2
 
 [Service]
-Type=exec
+Type=notify
+NotifyAccess=main
 ExecStart=/usr/lib/oneplus13-ssc/prepare --serve
+RuntimeDirectory=oneplus13-ssc
+RuntimeDirectoryMode=0700
+TimeoutStartSec=30
+Restart=on-failure
+RestartSec=2
 UMask=0077
 LimitCORE=0
 NoNewPrivileges=yes
@@ -18,3 +28,6 @@ PrivateMounts=yes
 DevicePolicy=closed
 DeviceAllow=/dev/disk/by-partlabel/persist r
 DeviceAllow=/dev/fastrpc-adsp-secure rw
+
+[Install]
+WantedBy=multi-user.target

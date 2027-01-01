@@ -1,0 +1,35 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-only
+"""Return a JSON array of passive NFC targets. No caller-supplied commands."""
+import contextlib
+import fcntl
+import json
+import os
+import runpy
+import signal
+import sys
+
+if len(sys.argv) != 1 or not sys.flags.isolated:
+    sys.exit('usage: oneplus13-nfc-poll')
+os.chdir('/')
+sys.dont_write_bytecode = True
+backend = runpy.run_path('/usr/lib/oneplus13-hw-test/hw-test-demo.py')
+if os.geteuid():
+    if not backend['desktop_allowed']():
+        sys.exit('passive discovery requires the active local session')
+    os.execv('/usr/bin/pkexec', ['pkexec', '--disable-internal-agent', backend['HELPER']])
+os.environ.clear()
+os.environ['PATH'] = '/usr/bin:/bin'
+lock = os.open('/run/oneplus13-nfc-poll.lock', os.O_CREAT | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
+try:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit('NFC busy')
+for sig in (signal.SIGTERM, signal.SIGHUP):
+    signal.signal(sig, backend['interrupted'])
+try:
+    with contextlib.redirect_stdout(sys.stderr):
+        targets = backend['nfc'](quiet=True)
+    print(json.dumps(targets))
+except (OSError, RuntimeError, ValueError) as error:
+    sys.exit(str(error))

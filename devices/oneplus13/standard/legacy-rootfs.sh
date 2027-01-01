@@ -116,7 +116,7 @@ EOF
 
     # Update legacy GNOME schema override on RAM sessions so long-press KEY_POWER
     # opens the native power menu ('interactive'), short-press KEY_SLEEP suspends
-    # directly, and battery idle triggers native DRM DPMS + deep suspend.
+    # directly, and battery idle requests native DRM DPMS + system suspend.
     if [ "$ram_mode" = 1 ]; then
         mkdir -p "$units/sysinit.target.wants"
         cat > "$units/oneplus13-native-power-policy.service" <<'EOF'

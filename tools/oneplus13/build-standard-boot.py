@@ -33,10 +33,19 @@ def build_standard_initramfs(
     modules_tar: Path,
     spr_profile: Path | None = None,
     *, legacy_rootfs: bool = True, regdb_dir: Path | None = None,
+    ram_digest: str | None = None,
 ) -> bytes:
     """Reuse the pinned BusyBox from base_initramfs with the decoupled standard init."""
     entries = read_cpio(gzip.decompress(base_initramfs.read_bytes()))
     init_bytes = (REPO / "devices/oneplus13/standard/init").read_bytes().replace(b"\r\n", b"\n")
+    entries.pop("ram-rootfs.sha256", None)
+    if ram_digest is not None:
+        if len(ram_digest) != 64 or any(c not in '0123456789abcdef' for c in ram_digest):
+            raise ValueError("Invalid RAM rootfs digest")
+        if 'bin/sha256sum' not in entries:
+            raise ValueError("Missing initramfs sha256sum")
+        entries['ram-rootfs.sha256'] = dict(mode=stat.S_IFREG | 0o400, major=0, minor=0,
+                                            data=(ram_digest + '\n').encode('ascii'))
     entries["init"] = {
         "mode": stat.S_IFREG | 0o755,
         "major": 0,
@@ -333,12 +342,12 @@ def main():
     with tempfile.TemporaryDirectory(prefix="op13-mkboot-") as tmp:
         mkbootimg = extract_mkbootimg(Path(tmp))
         persistent_cmdline = (
-            "rdinit=/init panic=15 fw_devlink=on fw_devlink.sync_state=timeout "
+            "rdinit=/init panic=15 mem_sleep_default=s2idle fw_devlink=on fw_devlink.sync_state=timeout "
             "gnome.is_vm=0 oneplus13.standard=1 oneplus13.root=PARTLABEL=linux_rootfs "
             "qcom_battmgr.oneplus13_otg_auto=1"
         )
         ram_cmdline = (
-            "rdinit=/init panic=15 fw_devlink=on fw_devlink.sync_state=timeout "
+            "rdinit=/init panic=15 mem_sleep_default=s2idle fw_devlink=on fw_devlink.sync_state=timeout "
             "gnome.is_vm=0 oneplus13.standard=1 oneplus13.ram=1 "
             "qcom_battmgr.oneplus13_otg_auto=1"
         )

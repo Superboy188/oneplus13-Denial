@@ -190,7 +190,7 @@ def main():
     if use_http:
         server=module.ThreadingHTTPServer(('127.0.0.1',8000),module.handler(rootfs,stats));server.daemon_threads=True
         thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
-    cmdline=('console=ttyAMA0 rdinit=/init panic=15 oneplus13.desktop=1 '
+    cmdline=('console=ttyAMA0 rdinit=/init panic=15 mem_sleep_default=s2idle oneplus13.desktop=1 '
              'oneplus13.desktop.qemu=1 '+('oneplus13.desktop.qemu-http=1 ' if use_http else '')+
              f'oneplus13.rootfs.sha256={expected_sha} oneplus13.rootfs.bytes={rootfs.stat().st_size}')
     command=['qemu-system-aarch64','-machine','virt','-cpu','cortex-a76','-m','6144','-smp','2',

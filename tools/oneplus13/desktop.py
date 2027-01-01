@@ -117,7 +117,7 @@ def main():
     packed, report = derive((kernel/'initramfs.cpio.gz').read_bytes())
     ramdisk = out/'initramfs-desktop.cpio.gz'
     ramdisk.write_bytes(packed)
-    cmdline = ('rdinit=/init panic=15 oneplus13.desktop=1 oneplus13.rootfs.sha256='+sha256(rootfs)+
+    cmdline = ('rdinit=/init panic=15 mem_sleep_default=s2idle oneplus13.desktop=1 oneplus13.rootfs.sha256='+sha256(rootfs)+
                ' oneplus13.rootfs.bytes='+str(rootfs.stat().st_size))
     (out/'desktop-cmdline.txt').write_text(cmdline+'\n')
     report.update(scope='RAM_DESKTOP_INITRAMFS_NOT_DEVICE_TESTED', hardware_tested=False,

@@ -1,0 +1,121 @@
+Subject: [PATCH] light: opt into firmware lux on the 10-value SSC rgb_rear stream
+
+Keep the default ambient_light interface. An explicit per-process source
+selection is for devices with this layout only. Reject invalid accuracy,
+unknown layouts and non-finite output. Hold the sensor across idle dispatch.
+
+--- a/src/libssc-sensor-light.c
++++ b/src/libssc-sensor-light.c
+@@ -16,6 +16,7 @@
+  * along with this program. If not, see <https://www.gnu.org/licenses/>.
+  */
+ 
++#include <math.h>
+ #include "libssc-client-private.h"
+ #include "libssc-common-private.h"
+ #include "ssc-common.pb-c.h"
+@@ -29,7 +30,7 @@
+ static guint signals[N_SIGNALS];
+ 
+ typedef struct _SSCSensorLightPrivate {
+-	guint report_id;
++	gulong report_id;
+ } SSCSensorLightPrivate;
+ 
+ G_DEFINE_TYPE_WITH_CODE (SSCSensorLight, ssc_sensor_light, SSC_TYPE_SENSOR,
+@@ -43,6 +44,7 @@
+ static void
+ signal_context_free (SignalContext *ctx)
+ {
++	g_object_unref (ctx->sensor);
+ 	g_slice_free (SignalContext, ctx);
+ }
+ 
+@@ -55,6 +57,23 @@
+ 	g_signal_emit (ctx->sensor, signals[SIGNAL_MEASUREMENT], 0, ctx->intensity);
+ 
+ 	return G_SOURCE_REMOVE;
++}
++
++/* The ten-channel rgb_rear report carries CCT at 0 and calibrated lux
++ * at 9. Do not infer a layout from length or reinterpret front RGBC. */
++static gboolean
++light_level (const SscLightResponse *msg, gboolean rear, gfloat *level)
++{
++	if (rear) {
++		if (msg->n_intensity != 10 || msg->accuracy < 1 || msg->accuracy > 3)
++			return FALSE;
++		*level = msg->intensity[9];
++	} else {
++		if (!msg->n_intensity)
++			return FALSE;
++		*level = msg->intensity[0];
++	}
++	return isfinite (*level) && *level >= 0;
+ }
+ 
+ static void
+@@ -80,17 +99,13 @@
+ 			return;
+ 		}
+ 
+-		/* Only report intensity in Lux, raw sensor values are ignored */
+-		if (msg->n_intensity >= 1) {
+-			intensity = msg->intensity[0];
+-
+-			/* Emit signal in main context instead of thread's context if intensity is positive */
+-			if (intensity >= 0.0) {
+-				ctx = g_slice_new0 (SignalContext);
+-				ctx->sensor = sensor;
+-				ctx->intensity = intensity;
+-				g_idle_add_full (G_PRIORITY_DEFAULT_IDLE, emit_signal, ctx, (GDestroyNotify)signal_context_free);
+-			}
++		g_autofree gchar *source = NULL;
++		g_object_get (sensor, SSC_SENSOR_DATA_TYPE, &source, NULL);
++		if (light_level (msg, g_strcmp0 (source, "rgb_rear") == 0, &intensity)) {
++			ctx = g_slice_new0 (SignalContext);
++			ctx->sensor = g_object_ref (sensor);
++			ctx->intensity = intensity;
++			g_idle_add_full (G_PRIORITY_DEFAULT_IDLE, emit_signal, ctx, (GDestroyNotify)signal_context_free);
+ 		}
+ 
+ 		ssc_light_response__free_unpacked (msg, NULL);
+@@ -125,7 +140,7 @@
+ ssc_sensor_light_close (SSCSensorLight *self, GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data)
+ {
+ 	GTask *task = NULL;
+-	SSCClient *client = NULL;
++	g_autoptr(SSCClient) client = NULL;
+ 	SSCSensorLightPrivate *priv = NULL;
+ 
+ 	g_assert (SSC_SENSOR_CLASS (ssc_sensor_light_parent_class)->close &&
+@@ -139,8 +154,7 @@
+ 		      SSC_SENSOR_CLIENT, &client,
+ 		      NULL);
+ 
+-	if (priv->report_id)
+-		g_signal_handler_disconnect (client, priv->report_id);
++	g_clear_signal_handler (&priv->report_id, client);
+ 
+ 	/* Close sensor */
+ 	SSC_SENSOR_CLASS (ssc_sensor_light_parent_class)->close (SSC_SENSOR (self), cancellable, (GAsyncReadyCallback)light_close_ready, task);
+@@ -191,7 +205,7 @@
+ ssc_sensor_light_open (SSCSensorLight *self, GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data)
+ {
+ 	SSCSensorLightPrivate *priv = NULL;
+-	SSCClient *client = NULL;
++	g_autoptr(SSCClient) client = NULL;
+ 	GTask *task = NULL;
+ 
+ 	g_assert (SSC_SENSOR_CLASS (ssc_sensor_light_parent_class)->open &&
+@@ -274,7 +288,9 @@
+ 			cancellable,
+ 			callback,
+ 			user_data,
+-			SSC_SENSOR_DATA_TYPE, "ambient_light",
++			SSC_SENSOR_DATA_TYPE,
++			g_strcmp0 (g_getenv ("LIBSSC_LIGHT_SOURCE"), "rgb_rear") == 0 ?
++				"rgb_rear" : "ambient_light",
+ 			NULL);
+ }
+ 

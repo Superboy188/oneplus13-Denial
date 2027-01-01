@@ -26,7 +26,7 @@ RELEASE = '7.4.0-oneplus13-port74'
 CMDLINE = ('rdinit=/init panic=15 fw_devlink=on fw_devlink.sync_state=timeout '
            'oneplus13.standard=1 oneplus13.ram=1 '
            'qcom_battmgr.oneplus13_otg_native=1 oneplus13.native_power_key=1 '
-           'oneplus13.ram_port=8017 deferred_probe_timeout=45')
+           'oneplus13.ram_port=8017 deferred_probe_timeout=45 mem_sleep_default=s2idle')
 SINK = '/oneplus13-abl/overlay-sink'
 
 
@@ -76,7 +76,7 @@ def provision_wifi(node, address, *, local=False):
     node['local-mac-address'] = address
 
 
-def board(blob, overlays, address=None, wifi=None, *, wifi_local=False):
+def board(blob, overlays, address=None, wifi=None, *, wifi_local=False, cmdline=CMDLINE):
     combined74.inspect(blob)
     tree = Fdt(blob)
     source = QUALIFIED / 'calibrated.dtb'
@@ -106,7 +106,7 @@ def board(blob, overlays, address=None, wifi=None, *, wifi_local=False):
     require(final.nodes['/soc@0/remoteproc@4080000']['status'] == b'disabled\0', 'Modem enabled')
     key = final.nodes['/soc@0/spmi@c400000/pmic@0/pon@1300/pwrkey']
     require(cells(key['linux,code']) == [116] and 'linux,short-press-code' not in key, 'Power key')
-    final.nodes['/chosen']['bootargs'] = CMDLINE.encode() + b'\0'
+    final.nodes['/chosen']['bootargs'] = cmdline.encode() + b'\0'
     if address is not None:
         provision_bluetooth(final.nodes[combined74.BT], address)
     if wifi is not None:
@@ -211,6 +211,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('kernel-dir', 'base-initramfs', 'root', 'output'):
         parser.add_argument('--' + name, type=Path, required=True)
+    parser.add_argument('--ram-rootfs', type=Path, help='Verify this final squashfs before RAM mount')
     parser.add_argument('--dtbo', nargs=2, type=Path, required=True, metavar=('A', 'B'))
     parser.add_argument('--bt-address-file', type=Path, required=True,
                         help='Private device address. Do not distribute the resulting image.')
@@ -234,7 +235,8 @@ def main():
     for line in (combined74.BOARD / 'kernel-patches-7.4/peripherals.config').read_text().splitlines():
         if line.startswith('CONFIG_'):
             require(line in config, line)
-    for name in ('USB_CONFIGFS_NCM', 'USB_CONFIGFS_ACM', 'USB_DWC3_QCOM', 'USB_DWC3_DUAL_ROLE',
+    for name in ('SUSPEND', 'SUSPEND_FREEZER',
+                 'USB_CONFIGFS_NCM', 'USB_CONFIGFS_ACM', 'USB_DWC3_QCOM', 'USB_DWC3_DUAL_ROLE',
                  'PHY_QCOM_M31_EUSB', 'PHY_QCOM_QMP_COMBO', 'BLK_DEV_LOOP', 'SQUASHFS_ZSTD',
                  'OVERLAY_FS', 'PSTORE_RAM', 'PSTORE_CONSOLE', 'PSTORE_PMSG', 'BATTERY_QCOM_BATTMGR'):
         require(f'CONFIG_{name}=y' in config, name)
@@ -245,29 +247,41 @@ def main():
     address = private_address(args.bt_address_file)
     wifi_path = args.wifi_address_file or args.wifi_local_address_file
     wifi = private_address(wifi_path) if wifi_path else None
+    cmdline = CMDLINE + (' oneplus13.ram_verify=1' if args.ram_rootfs is not None else '')
     tree = board((d / DTB).read_bytes(), overlays, address, wifi,
-                 wifi_local=args.wifi_local_address_file is not None)
+                 wifi_local=args.wifi_local_address_file is not None, cmdline=cmdline)
     check_firmware(args.root, tree)
     regdb = args.root / 'usr/lib/firmware'
     for option in ('CFG80211_REQUIRE_SIGNED_REGDB', 'CFG80211_USE_KERNEL_REGDB_KEYS'):
         require(f'CONFIG_{option}=y' in config, option)
     power = 'etc/systemd/logind.conf.d/80-oneplus13-standard-power.conf'
     require((args.root / power).is_file(), power)
+    ram_digest = None
+    if args.ram_rootfs is not None:
+        rootfs = args.ram_rootfs.lstat()
+        require(stat.S_ISREG(rootfs.st_mode) and 1024**2 <= rootfs.st_size <= 3 * 1024**3,
+                'Expected a regular RAM image of 1 MiB to 3 GiB')
+        ram_digest = sha256(args.ram_rootfs)
     initrd = standard.build_standard_initramfs(args.base_initramfs, modules,
-                                              legacy_rootfs=False, regdb_dir=regdb)
+                                              legacy_rootfs=False, regdb_dir=regdb,
+                                              ram_digest=ram_digest)
     geometry = json.loads((QUALIFIED / 'boot-geometry.json').read_text())
     with tempfile.TemporaryDirectory(prefix='dodge74-') as path:
         tmp = Path(path)
         ram, img = tmp / 'ramdisk.gz', tmp / 'boot.img'
         ram.write_bytes(initrd)
-        standard.make_boot_image(standard.extract_mkbootimg(tmp), kernel, ram, tree, CMDLINE, img, geometry)
+        standard.make_boot_image(standard.extract_mkbootimg(tmp), kernel, ram, tree, cmdline, img, geometry)
         sections = boot_sections(img.read_bytes())
-        require(img.read_bytes()[64:576].split(b'\0')[0] == CMDLINE.encode(), 'Header cmdline')
+        require(img.read_bytes()[64:576].split(b'\0')[0] == cmdline.encode(), 'Header cmdline')
         require(sections == {'kernel': kernel.read_bytes(), 'ramdisk': initrd, 'dtb': tree},
                 'Unexpected boot sections')
         files = read_cpio(gzip.decompress(sections['ramdisk']))
         require(files['init']['data'] == (combined74.BOARD / 'standard/init').read_bytes(), 'init')
+        if ram_digest is not None:
+            require(files['ram-rootfs.sha256']['data'] == (ram_digest + '\n').encode('ascii'),
+                    'RAM image checksum not preserved')
         public = Fdt(sections['dtb'])
+        require(public.nodes['/chosen']['bootargs'] == cmdline.encode() + b'\0', 'DT cmdline')
         require(public.nodes[combined74.BT].pop('local-bd-address')[::-1] == address,
                 'Bluetooth address did not survive packaging')
         for name in ('regulatory.db', 'regulatory.db.p7s'):

@@ -136,7 +136,7 @@ def main():
         ramdisk_path = out / 'initramfs.cpio.gz'
         ramdisk_path.write_bytes(ramdisk)
         (out/'native-initramfs-verification.json').write_text(json.dumps(native_report, indent=2)+'\n')
-    cmdline = 'rdinit=/init panic=15 oneplus13.watchdog=300'
+    cmdline = 'rdinit=/init panic=15 mem_sleep_default=s2idle oneplus13.watchdog=300'
     with tempfile.TemporaryDirectory(prefix='oneplus13-pack-') as temp:
         tmp = Path(temp)
         with tarfile.open(archive) as package:

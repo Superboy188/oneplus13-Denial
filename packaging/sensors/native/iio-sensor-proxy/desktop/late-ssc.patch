@@ -1,0 +1,569 @@
+--- a/src/drivers.h
++++ b/src/drivers.h
+@@ -6,7 +6,7 @@
+  * the Free Software Foundation.
+  */
+ 
+-#include <glib.h>
++#include <gio/gio.h>
+ #include <gudev/gudev.h>
+ 
+ #include "accel-attributes.h"
+@@ -61,6 +61,9 @@
+ 	void           (*set_polling) (SensorDevice       *device,
+ 				       gboolean            state);
+ 	void           (*close)       (SensorDevice       *device);
++
++	/* SSC publishes logical sensors after its transport appears. */
++	SensorDevice * (*probe)       (GUdevDevice *device, GCancellable *cancel);
+ } SensorDriver;
+ 
+ struct SensorDevice {
+@@ -102,16 +105,17 @@
+ driver_open (SensorDriver       *driver,
+ 	     GUdevDevice        *device,
+ 	     ReadingsUpdateFunc  callback_func,
+-	     gpointer            user_data)
++	     gpointer            user_data,
++	     GCancellable       *cancel)
+ {
+ 	SensorDevice *sensor_device;
+ 
+ 	g_return_val_if_fail (driver, NULL);
+-	g_return_val_if_fail (driver->open, NULL);
++	g_return_val_if_fail (driver->open || driver->probe, NULL);
+ 	g_return_val_if_fail (device, NULL);
+ 	g_return_val_if_fail (callback_func, NULL);
+ 
+-	sensor_device = driver->open (device);
++	sensor_device = driver->probe ? driver->probe (device, cancel) : driver->open (device);
+ 	if (!sensor_device)
+ 		return NULL;
+ 	sensor_device->drv = driver;
+--- a/src/drv-ssc-accel.c
++++ b/src/drv-ssc-accel.c
+@@ -32,22 +32,7 @@
+ static gboolean
+ ssc_accelerometer_discover (GUdevDevice *device)
+ {
+-	g_autoptr(SSCSensorAccelerometer) sensor = NULL;
+-
+-	/* Verify presence of FastRPC device */
+-	if (!drv_check_udev_sensor_type (device, "ssc-accel", NULL))
+-		return FALSE;
+-
+-	/* Open and close SSC accelerometer for discovering */
+-	sensor = ssc_sensor_accelerometer_new_sync (g_cancellable_get_current (), NULL);
+-	if (!sensor)
+-		return FALSE;
+-
+-	if (!ssc_sensor_accelerometer_close_sync (sensor, NULL, NULL))
+-		return FALSE;
+-
+-	g_debug ("Found SSC accelerometer at %s", g_udev_device_get_sysfs_path (device));
+-	return TRUE;
++	return drv_check_udev_sensor_type (device, "ssc-accel", NULL);
+ }
+ 
+ static void
+@@ -74,7 +59,7 @@
+ }
+ 
+ static SensorDevice *
+-ssc_accelerometer_open (GUdevDevice *device)
++ssc_accelerometer_open (GUdevDevice *device, GCancellable *cancel)
+ {
+ 	g_autoptr(GError) error = NULL;
+ 	SensorDevice *sensor_device;
+@@ -84,11 +69,10 @@
+ 	sensor_device->priv = g_new0 (DrvData, 1);
+ 
+ 	drv_data = (DrvData *) sensor_device->priv;
+-	drv_data->sensor = ssc_sensor_accelerometer_new_sync (g_cancellable_get_current (), &error);
++	drv_data->sensor = ssc_sensor_accelerometer_new_sync (cancel, &error);
+ 	if (!drv_data->sensor) {
+-		if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+-			g_warning ("Creating SSC accelerometer sensor failed: %s",
+-				   error ? error->message : "No sensor available");
++		if (error && !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++			g_debug ("SSC probe failed: %s", error->message);
+ 		g_free (drv_data);
+ 		g_free (sensor_device);
+ 		return NULL;
+@@ -151,7 +135,7 @@
+ 	.type = DRIVER_TYPE_ACCEL,
+ 
+ 	.discover = ssc_accelerometer_discover,
+-	.open = ssc_accelerometer_open,
++	.probe = ssc_accelerometer_open,
+ 	.set_polling = ssc_accelerometer_set_polling,
+ 	.close = ssc_accelerometer_close,
+ };
+--- a/src/drv-ssc-proximity.c
++++ b/src/drv-ssc-proximity.c
+@@ -28,26 +28,7 @@
+ static gboolean
+ ssc_proximity_discover (GUdevDevice *device)
+ {
+-	SSCSensorProximity *sensor = NULL;
+-
+-	/* Verify presence of FastRPC device */
+-	if (!drv_check_udev_sensor_type (device, "ssc-proximity", NULL))
+-		return FALSE;
+-
+-	/* Open and close SSC proximity sensor for discovering */
+-	sensor = ssc_sensor_proximity_new_sync (g_cancellable_get_current (), NULL);
+-	if (!sensor)
+-		return FALSE;
+-
+-	if (!ssc_sensor_proximity_close_sync (sensor, NULL, NULL)) {
+-		g_clear_object (&sensor);
+-		return FALSE;
+-	}
+-
+-	g_clear_object (&sensor);
+-
+-	g_debug ("Found SSC proximity at %s", g_udev_device_get_sysfs_path (device));
+-	return TRUE;
++	return drv_check_udev_sensor_type (device, "ssc-proximity", NULL);
+ }
+ 
+ static void
+@@ -61,7 +42,7 @@
+ }
+ 
+ static SensorDevice *
+-ssc_proximity_open (GUdevDevice *device)
++ssc_proximity_open (GUdevDevice *device, GCancellable *cancel)
+ {
+ 	g_autoptr(GError) error = NULL;
+ 	SensorDevice *sensor_device;
+@@ -70,11 +51,10 @@
+ 	sensor_device = g_new0 (SensorDevice, 1);
+ 	sensor_device->priv = g_new0 (DrvData, 1);
+ 	drv_data = (DrvData *) sensor_device->priv;
+-	drv_data->sensor = ssc_sensor_proximity_new_sync (g_cancellable_get_current (), &error);
++	drv_data->sensor = ssc_sensor_proximity_new_sync (cancel, &error);
+ 	if (!drv_data->sensor) {
+-		if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+-			g_warning ("Creating SSC proximity sensor failed: %s",
+-				   error ? error->message : "No sensor available");
++		if (error && !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++			g_debug ("SSC probe failed: %s", error->message);
+ 		g_free (drv_data);
+ 		g_free (sensor_device);
+ 		return NULL;
+@@ -130,7 +110,7 @@
+ 	.type = DRIVER_TYPE_PROXIMITY,
+ 
+ 	.discover = ssc_proximity_discover,
+-	.open = ssc_proximity_open,
++	.probe = ssc_proximity_open,
+ 	.set_polling = ssc_proximity_set_polling,
+ 	.close = ssc_proximity_close,
+ };
+--- a/src/drv-ssc-compass.c
++++ b/src/drv-ssc-compass.c
+@@ -28,22 +28,7 @@
+ static gboolean
+ ssc_compass_discover (GUdevDevice *device)
+ {
+-	g_autoptr(SSCSensorCompass) sensor = NULL;
+-
+-	/* Verify presence of FastRPC device */
+-	if (!drv_check_udev_sensor_type (device, "ssc-compass", NULL))
+-		return FALSE;
+-
+-	/* Open and close SSC compass for discovering */
+-	sensor = ssc_sensor_compass_new_sync (g_cancellable_get_current (), NULL);
+-	if (!sensor)
+-		return FALSE;
+-
+-	if (!ssc_sensor_compass_close_sync (sensor, NULL, NULL))
+-		return FALSE;
+-
+-	g_debug ("Found SSC compass at %s", g_udev_device_get_sysfs_path (device));
+-	return TRUE;
++	return drv_check_udev_sensor_type (device, "ssc-compass", NULL);
+ }
+ 
+ static void
+@@ -58,7 +43,7 @@
+ }
+ 
+ static SensorDevice *
+-ssc_compass_open (GUdevDevice *device)
++ssc_compass_open (GUdevDevice *device, GCancellable *cancel)
+ {
+ 	g_autoptr(GError) error = NULL;
+ 	SensorDevice *sensor_device;
+@@ -68,11 +53,10 @@
+ 	sensor_device->priv = g_new0 (DrvData, 1);
+ 
+ 	drv_data = (DrvData *) sensor_device->priv;
+-	drv_data->sensor = ssc_sensor_compass_new_sync (g_cancellable_get_current (), &error);
++	drv_data->sensor = ssc_sensor_compass_new_sync (cancel, &error);
+ 	if (!drv_data->sensor) {
+-		if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+-			g_warning ("Creating SSC compass sensor failed: %s",
+-				   error ? error->message : "No sensor available");
++		if (error && !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++			g_debug ("SSC probe failed: %s", error->message);
+ 		g_free (drv_data);
+ 		g_free (sensor_device);
+ 		return NULL;
+@@ -129,7 +113,7 @@
+ 	.type = DRIVER_TYPE_COMPASS,
+ 
+ 	.discover = ssc_compass_discover,
+-	.open = ssc_compass_open,
++	.probe = ssc_compass_open,
+ 	.set_polling = ssc_compass_set_polling,
+ 	.close = ssc_compass_close,
+ };
+--- a/src/drv-ssc-light.c
++++ b/src/drv-ssc-light.c
+@@ -28,22 +28,7 @@
+ static gboolean
+ ssc_light_discover (GUdevDevice *device)
+ {
+-	g_autoptr(SSCSensorLight) sensor = NULL;
+-
+-	/* Verify presence of FastRPC device */
+-	if (!drv_check_udev_sensor_type (device, "ssc-light", NULL))
+-		return FALSE;
+-
+-	/* Open and close SSC light sensor for discovering */
+-	sensor = ssc_sensor_light_new_sync (g_cancellable_get_current (), NULL);
+-	if (!sensor)
+-		return FALSE;
+-
+-	if (!ssc_sensor_light_close_sync (sensor, NULL, NULL))
+-		return FALSE;
+-
+-	g_debug ("Found SSC light at %s", g_udev_device_get_sysfs_path (device));
+-	return TRUE;
++	return drv_check_udev_sensor_type (device, "ssc-light", NULL);
+ }
+ 
+ static void
+@@ -58,7 +43,7 @@
+ }
+ 
+ static SensorDevice *
+-ssc_light_open (GUdevDevice *device)
++ssc_light_open (GUdevDevice *device, GCancellable *cancel)
+ {
+ 	g_autoptr(GError) error = NULL;
+ 	SensorDevice *sensor_device;
+@@ -68,11 +53,10 @@
+ 	sensor_device->priv = g_new0 (DrvData, 1);
+ 
+ 	drv_data = (DrvData *) sensor_device->priv;
+-	drv_data->sensor = ssc_sensor_light_new_sync (g_cancellable_get_current (), &error);
++	drv_data->sensor = ssc_sensor_light_new_sync (cancel, &error);
+ 	if (!drv_data->sensor) {
+-		if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+-			g_warning ("Creating SSC light sensor failed: %s",
+-				   error ? error->message : "No sensor available");
++		if (error && !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++			g_debug ("SSC probe failed: %s", error->message);
+ 		g_free (drv_data);
+ 		g_free (sensor_device);
+ 		return NULL;
+@@ -129,7 +113,7 @@
+ 	.type = DRIVER_TYPE_LIGHT,
+ 
+ 	.discover = ssc_light_discover,
+-	.open = ssc_light_open,
++	.probe = ssc_light_open,
+ 	.set_polling = ssc_light_set_polling,
+ 	.close = ssc_light_close,
+ };
+--- a/src/iio-sensor-proxy.c
++++ b/src/iio-sensor-proxy.c
+@@ -38,6 +38,9 @@
+ 	GMainLoop *loop;
+ 	GCancellable *discovery;
+ 	GUdevClient *client;
++	GUdevDevice *pending[NUM_SENSOR_TYPES];
++	GCancellable *probe_cancel;
++	guint probe_timeout, probe_retry, probe_round;
+ 	GDBusNodeInfo *introspection_data;
+ 	GDBusConnection *connection;
+ 	guint name_id;
+@@ -123,12 +126,11 @@
+ 	return (DRIVER_FOR_TYPE(driver_type) != NULL);
+ }
+ 
+-static gboolean
++static void
+ find_sensors (GUdevClient *client,
+ 	      SensorData  *data)
+ {
+ 	GList *devices, *input, *platform, *l;
+-	gboolean found = FALSE;
+ 
+ 	devices = g_udev_client_query_by_subsystem (client, "iio");
+ 	input = g_udev_client_query_by_subsystem (client, "input");
+@@ -152,14 +154,17 @@
+ 				goto done;
+ 			if (!driver_type_exists (data, driver->type) &&
+ 			    driver_discover (driver, dev)) {
++				if (driver->probe) {
++					if (!data->pending[driver->type])
++						data->pending[driver->type] = g_object_ref (dev);
++					continue;
++				}
+ 				g_debug ("Found device %s of type %s at %s",
+ 					 g_udev_device_get_sysfs_path (dev),
+ 					 driver_type_to_str (driver->type),
+ 					 driver->driver_name);
+ 				UDEV_DEVICE_FOR_TYPE(driver->type) = g_object_ref (dev);
+ 				DRIVER_FOR_TYPE(driver->type) = (SensorDriver *) driver;
+-
+-				found = TRUE;
+ 			}
+ 		}
+ 
+@@ -172,7 +177,6 @@
+ 
+ done:
+ 	g_list_free_full (devices, g_object_unref);
+-	return found;
+ }
+ 
+ static void
+@@ -486,6 +490,10 @@
+ 	    g_hash_table_size (ht) == 0) {
+ 		SensorDevice *sensor_device = DEVICE_FOR_TYPE(driver_type);
+ 		driver_set_polling (sensor_device, FALSE);
++		if (data->sensor_startup_dbus_event_delayed[driver_type]) {
++			data->sensor_startup_dbus_event_delayed[driver_type] = FALSE;
++			send_driver_changed_dbus_event (data, driver_type);
++		}
+ 	}
+ }
+ 
+@@ -811,21 +819,119 @@
+ }
+ 
+ static void
++finish_probes (SensorData *data)
++{
++	g_clear_handle_id (&data->probe_retry, g_source_remove);
++	g_clear_handle_id (&data->probe_timeout, g_source_remove);
++	g_clear_object (&data->probe_cancel);
++	for (guint i = 0; i < NUM_SENSOR_TYPES; i++)
++		g_clear_object (&data->pending[i]);
++}
++
++static gboolean
++probes_pending (SensorData *data)
++{
++	for (guint i = 0; i < NUM_SENSOR_TYPES; i++) {
++		if (data->pending[i] && !driver_type_exists (data, i))
++			return TRUE;
++	}
++	return FALSE;
++}
++
++static gboolean
++expire_probes (gpointer user_data)
++{
++	SensorData *data = user_data;
++
++	data->probe_timeout = 0;
++	g_cancellable_cancel (data->probe_cancel);
++	if (data->probe_retry)
++		g_source_set_ready_time (g_main_context_find_source_by_id (NULL, data->probe_retry), 0);
++	return G_SOURCE_REMOVE;
++}
++
++/* A FastRPC uevent says nothing about which SUIDs have been published.
++ * Probe only tagged, missing types, once per round. The separate deadline
++ * interrupts a nested libssc wait without cancelling active subscriptions. */
++static gboolean
++probe_sensors (gpointer user_data)
++{
++	SensorData *data = user_data;
++
++	data->probe_retry = 0;
++	for (guint i = 0; i < G_N_ELEMENTS (drivers); i++) {
++		SensorDriver *driver = (SensorDriver *) drivers[i];
++		DriverType type = driver->type;
++		g_autoptr(GUdevDevice) device = NULL;
++		SensorDevice *sensor;
++
++		if (!driver->probe || !data->pending[type] || driver_type_exists (data, type))
++			continue;
++		if (g_cancellable_is_cancelled (data->probe_cancel))
++			break;
++
++		/* A remove or termination can arrive inside new_sync(). */
++		device = g_object_ref (data->pending[type]);
++		sensor = driver_open (driver, device, driver_type_to_callback_func (type),
++				      data, data->probe_cancel);
++		if (device != data->pending[type] || driver_type_exists (data, type) ||
++		    g_cancellable_is_cancelled (data->probe_cancel)) {
++			if (sensor)
++				driver_close (sensor);
++			continue;
++		}
++		if (!sensor)
++			continue;
++
++		g_debug ("Found %s on probe %u", driver->driver_name, data->probe_round + 1);
++		UDEV_DEVICE_FOR_TYPE(type) = g_steal_pointer (&data->pending[type]);
++		DEVICE_FOR_TYPE(type) = sensor;
++		DRIVER_FOR_TYPE(type) = driver;
++		if (g_hash_table_size (data->clients[type])) {
++			data->sensor_startup_dbus_event_delayed[type] = TRUE;
++			driver_set_polling (sensor, TRUE);
++		} else {
++			send_driver_changed_dbus_event (data, type);
++		}
++	}
++
++	if (probes_pending (data) && data->probe_round < 5 && !g_cancellable_is_cancelled (data->probe_cancel)) {
++		guint delay = 250u << data->probe_round++;
++		data->probe_retry = g_timeout_add (delay, probe_sensors, data);
++		return G_SOURCE_REMOVE;
++	}
++	finish_probes (data);
++	if (!any_sensors_left (data) && !g_cancellable_is_cancelled (data->discovery)) {
++		g_message ("No sensors or missing kernel drivers for the sensors. Exiting");
++		g_main_loop_quit (data->loop);
++	}
++	return G_SOURCE_REMOVE;
++}
++
++static void
++start_probes (SensorData *data)
++{
++	if (data->probe_cancel || !probes_pending (data))
++		return;
++	data->probe_round = 0;
++	data->probe_cancel = g_cancellable_new ();
++	data->probe_timeout = g_timeout_add (10000, expire_probes, data);
++	data->probe_retry = g_idle_add (probe_sensors, data);
++}
++
++static void
+ name_acquired_handler (GDBusConnection *connection,
+ 		       const gchar     *name,
+ 		       gpointer         user_data)
+ {
+ 	SensorData *data = user_data;
+ 	guint i;
+-	gboolean found;
+ 	PropertiesMask initial = PROP_ALL;
+ 	PropertiesMask initial_compass = PROP_ALL_COMPASS;
+ 
+-	found = find_sensors (data->client, data);
++	find_sensors (data->client, data);
+ 	if (g_cancellable_is_cancelled (data->discovery))
+ 		return;
+-	if (!found)
+-		goto bail;
+ 
+ 	g_signal_connect (G_OBJECT (data->client), "uevent",
+ 			  G_CALLBACK (sensor_changes), data);
+@@ -840,7 +946,7 @@
+ 			continue;
+ 
+ 		sensor_device = driver_open (DRIVER_FOR_TYPE(i), UDEV_DEVICE_FOR_TYPE(i),
+-					     driver_type_to_callback_func (data->drivers[i]->type), data);
++					     driver_type_to_callback_func (data->drivers[i]->type), data, data->discovery);
+ 		if (!sensor_device) {
+ 			DRIVER_FOR_TYPE(i) = NULL;
+ 			g_clear_object (&UDEV_DEVICE_FOR_TYPE(i));
+@@ -860,19 +966,18 @@
+ 
+ 	if (g_cancellable_is_cancelled (data->discovery))
+ 		return;
+-	if (!any_sensors_left (data))
+-		goto bail;
++	if (any_sensors_left (data)) {
++		if (initial)
++			send_dbus_event (data, initial);
++		if (initial_compass)
++			send_dbus_event (data, initial_compass);
++	}
+ 
+-	if (initial)
+-		send_dbus_event (data, initial);
+-	if (initial_compass)
+-		send_dbus_event (data, initial_compass);
+-	return;
+-
+-bail:
+-	data->ret = 0;
+-	g_message ("No sensors or missing kernel drivers for the sensors. Exiting");
+-	g_main_loop_quit (data->loop);
++	start_probes (data);
++	if (!data->probe_cancel && !any_sensors_left (data)) {
++		g_message ("No sensors or missing kernel drivers for the sensors. Exiting");
++		g_main_loop_quit (data->loop);
++	}
+ }
+ 
+ static gboolean
+@@ -1081,6 +1186,7 @@
+ 	if (data == NULL)
+ 		return;
+ 
++	finish_probes (data);
+ 	if (data->name_id != 0) {
+ 		g_bus_unown_name (data->name_id);
+ 		data->name_id = 0;
+@@ -1118,6 +1224,10 @@
+ 		for (i = 0; i < NUM_SENSOR_TYPES; i++) {
+ 			GUdevDevice *dev = UDEV_DEVICE_FOR_TYPE(i);
+ 
++			if (data->pending[i] &&
++			    g_str_equal (g_udev_device_get_sysfs_path (device),
++			                 g_udev_device_get_sysfs_path (data->pending[i])))
++				g_clear_object (&data->pending[i]);
+ 			if (!dev)
+ 				continue;
+ 
+@@ -1157,7 +1267,7 @@
+ 			}
+ 		}
+ 
+-		if (!any_sensors_left (data))
++		if (!data->probe_cancel && !any_sensors_left (data))
+ 			g_main_loop_quit (data->loop);
+ 	} else if (g_strcmp0 (action, "add") == 0) {
+ 		for (i = 0; i < G_N_ELEMENTS(drivers); i++) {
+@@ -1169,13 +1279,19 @@
+ 			    !g_cancellable_is_cancelled (data->discovery)) {
+ 				SensorDevice *sensor_device = NULL;
+ 
++				if (driver->probe) {
++					if (!data->pending[driver->type])
++						data->pending[driver->type] = g_object_ref (device);
++					start_probes (data);
++					continue;
++				}
+ 				g_debug ("Found hotplugged device %s of type %s at %s",
+ 					 g_udev_device_get_sysfs_path (device),
+ 					 driver_type_to_str (driver->type),
+ 					 driver->driver_name);
+ 
+ 				sensor_device = driver_open (driver, device,
+-					driver_type_to_callback_func (driver->type), data);
++					driver_type_to_callback_func (driver->type), data, data->discovery);
+ 
+ 				if (sensor_device) {
+ 					GHashTable *ht;
+@@ -1214,6 +1330,8 @@
+ 
+ 	g_debug ("Shutting down");
+ 	g_cancellable_cancel (data->discovery);
++	if (data->probe_cancel)
++		g_cancellable_cancel (data->probe_cancel);
+ 	g_main_loop_quit (data->loop);
+ 
+ 	return G_SOURCE_CONTINUE;

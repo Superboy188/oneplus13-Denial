@@ -126,14 +126,15 @@ def main():
     old_cmdline = old_cmdline.split(b"\0", 1)[0].decode()
     ramdisk = derive(sections["ramdisk"])
     cmdline = (
-        "rdinit=/init panic=15 oneplus13.desktop=1 oneplus13.persistent=1 "
+        "rdinit=/init panic=15 mem_sleep_default=s2idle oneplus13.desktop=1 oneplus13.persistent=1 "
         + ("oneplus13.persistent.debug=1 " if args.debug else "")
         +
         "oneplus13.root=PARTLABEL=linux_rootfs "
         "oneplus13.shared=PARTLABEL=shared_media "
         "qcom_battmgr.oneplus13_otg_auto=1 oneplus13.first_user_audio=1"
     )
-    if len(cmdline) > 256:
+    # The v2 primary cmdline field is bytes 64..575; reserve the NUL.
+    if len(cmdline.encode()) >= 512:
         raise ValueError("Persistent cmdline exceeds boot header capacity")
     out = args.output.resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -181,6 +182,10 @@ def main():
             str(out),
         ]
         run(command)
+        with out.open("rb") as boot:
+            boot.seek(64)
+            if boot.read(512).split(b"\0", 1)[0] != cmdline.encode():
+                raise ValueError("Persistent boot header lost cmdline arguments")
     unsigned_bytes = out.stat().st_size
     unsigned_sha = sha256(out)
     signed = False

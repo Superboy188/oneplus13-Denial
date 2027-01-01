@@ -1,0 +1,105 @@
+--- a/libavcodec/v4l2_context.h
++++ b/libavcodec/v4l2_context.h
+@@ -93,6 +93,9 @@
+      */
+     int done;
+ 
++    /* Capture wait woke for OUTPUT readiness alone. */
++    int output_ready;
++
+ } V4L2Context;
+ 
+ /**
+--- a/libavcodec/v4l2_m2m.h
++++ b/libavcodec/v4l2_m2m.h
+@@ -56,6 +56,8 @@
+ 
+     /* null frame/packet received */
+     int draining;
++    /* Decoder: zero is a valid timestamp only after a timestamped packet. */
++    int seen_packet_pts;
+     AVPacket buf_pkt;
+ 
+     /* Reference to a frame. Only used during encoding */
+--- a/libavcodec/v4l2_context.c
++++ b/libavcodec/v4l2_context.c
+@@ -371,8 +371,10 @@
+             /* the driver is ready to accept more input; instead of waiting for the capture
+              * buffer to complete we return NULL so input can proceed (we are single threaded)
+              */
+-            if (pfd.revents & (POLLOUT | POLLWRNORM))
++            if (pfd.revents & (POLLOUT | POLLWRNORM)) {
++                ctx->output_ready = 1;
+                 return NULL;
++            }
+         }
+ 
+ dequeue:
+@@ -621,12 +623,18 @@
+     if (ret)
+         return ret;
+ 
+-    return ff_v4l2_buffer_enqueue(avbuf);
++    ret = ff_v4l2_buffer_enqueue(avbuf);
++    if (!ret && pkt->pts != AV_NOPTS_VALUE)
++        s->seen_packet_pts = 1;
++    return ret;
+ }
+ 
+ int ff_v4l2_context_dequeue_frame(V4L2Context* ctx, AVFrame* frame, int timeout)
+ {
+     V4L2Buffer *avbuf;
++    int ret;
++
++    ctx->output_ready = 0;
+ 
+     /*
+      * timeout=-1 blocks until:
+@@ -641,7 +649,12 @@
+         return AVERROR(EAGAIN);
+     }
+ 
+-    return ff_v4l2_buffer_buf_to_avframe(frame, avbuf);
++    ret = ff_v4l2_buffer_buf_to_avframe(frame, avbuf);
++    /* v4l2_set_pts encodes missing timestamps as zero. Do not feed
++     * repeated synthetic zeroes to the frame synchronizer on raw streams. */
++    if (!ret && !frame->pts && !ctx_to_m2mctx(ctx)->seen_packet_pts)
++        frame->pts = AV_NOPTS_VALUE;
++    return ret;
+ }
+ 
+ int ff_v4l2_context_dequeue_packet(V4L2Context* ctx, AVPacket* pkt)
+--- a/libavcodec/v4l2_m2m_dec.c
++++ b/libavcodec/v4l2_m2m_dec.c
+@@ -138,8 +138,9 @@
+     V4L2m2mContext *s = ((V4L2m2mPriv*)avctx->priv_data)->context;
+     V4L2Context *const capture = &s->capture;
+     V4L2Context *const output = &s->output;
+-    int ret;
+-
++    int ret, retried_pending = 0;
++
++retry:
+     if (!s->buf_pkt.size) {
+         ret = ff_decode_get_packet(avctx, &s->buf_pkt);
+         if (ret < 0) {
+@@ -172,7 +173,18 @@
+     }
+ 
+ dequeue:
+-    return ff_v4l2_context_dequeue_frame(capture, frame, -1);
++    ret = ff_v4l2_context_dequeue_frame(capture, frame, -1);
++    /* POLLOUT can wake capture while a packet is still pending, or
++     * immediately after the final packet was queued. Only ask the
++     * caller for input when ff_decode_get_packet() needs more. */
++    if (ret == AVERROR(EAGAIN) && capture->output_ready && !s->draining) {
++        /* A second wake without queue progress must not spin. */
++        if (s->buf_pkt.size && retried_pending)
++            return ret;
++        retried_pending = !!s->buf_pkt.size;
++        goto retry;
++    }
++    return ret;
+ fail:
+     av_packet_unref(&s->buf_pkt);
+     return ret;

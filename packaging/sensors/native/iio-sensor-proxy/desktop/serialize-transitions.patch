@@ -1,0 +1,261 @@
+Subject: [PATCH] proxy: serialize cancellable SSC Claim/Release transitions
+
+Coalesce nested main-context requests while an enable/disable is pending.
+Keep cancellation for enable and normal cleanup for disable. Applies after
+the paired shutdown series; adds no polling or board checks.
+
+--- a/src/drv-ssc-accel.c
++++ b/src/drv-ssc-accel.c
+@@ -22,6 +22,8 @@
+ typedef struct DrvData {
+ 	SSCSensorAccelerometer *sensor;
+ 	gulong measurement_id;
++	gboolean polling_requested;
++	gboolean polling_changing;
+ 	AccelVec3 *mount_matrix;
+ 	AccelLocation location;
+ 	AccelScale scale;
+@@ -108,32 +110,28 @@
+ {
+ 	DrvData *drv_data = (DrvData *) sensor_device->priv;
+ 	g_autoptr(GError) error = NULL;
+-	if (state) {
+-		if (drv_data->measurement_id)
+-			return;
+ 
+-		/* Start listening for measurements */
+-		drv_data->measurement_id = g_signal_connect (drv_data->sensor,
+-					                     "measurement",
+-							     G_CALLBACK (measurement_cb),
+-							     sensor_device);
+-		/* Enable sensor */
+-		if (!ssc_sensor_accelerometer_open_sync (drv_data->sensor, g_cancellable_get_current (), &error) &&
+-		    !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+-			g_warning ("Opening SSC accelerometer sensor failed: %s",
+-				   error ? error->message : "No sensor available");
+-	} else {
+-		if (!drv_data->measurement_id)
+-			return;
+-
+-		/* Stop listening for measurements */
+-		g_clear_signal_handler (&drv_data->measurement_id, drv_data->sensor);
+-
+-		/* Disable sensor */
+-		if (!ssc_sensor_accelerometer_close_sync (drv_data->sensor, NULL, &error))
+-			g_warning ("Closing SSC accelerometer sensor failed: %s",
+-				   error ? error->message : "No error details");
++	drv_data->polling_requested = state;
++	if (drv_data->polling_changing)
++		return;
++	drv_data->polling_changing = TRUE;
++	while (!!drv_data->measurement_id != drv_data->polling_requested) {
++		if (drv_data->polling_requested) {
++			drv_data->measurement_id = g_signal_connect (drv_data->sensor, "measurement",
++			                                           G_CALLBACK (measurement_cb), sensor_device);
++			if (!ssc_sensor_accelerometer_open_sync (drv_data->sensor, g_cancellable_get_current (), &error)) {
++				g_clear_signal_handler (&drv_data->measurement_id, drv_data->sensor);
++				break;
++			}
++		} else {
++			g_clear_signal_handler (&drv_data->measurement_id, drv_data->sensor);
++			if (!ssc_sensor_accelerometer_close_sync (drv_data->sensor, NULL, &error))
++				break;
++		}
+ 	}
++	drv_data->polling_changing = FALSE;
++	if (error && !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++		g_warning ("SSC polling transition failed: %s", error->message);
+ }
+ 
+ static void
+--- a/src/drv-ssc-compass.c
++++ b/src/drv-ssc-compass.c
+@@ -21,6 +21,8 @@
+ typedef struct DrvData {
+ 	SSCSensorCompass *sensor;
+ 	gulong measurement_id;
++	gboolean polling_requested;
++	gboolean polling_changing;
+ } DrvData;
+ 
+ static gboolean
+@@ -88,32 +90,27 @@
+ 	DrvData *drv_data = (DrvData *) sensor_device->priv;
+ 	g_autoptr(GError) error = NULL;
+ 
+-	if (state) {
+-		if (drv_data->measurement_id)
+-			return;
+-		/* Start listening for measurements */
+-		drv_data->measurement_id = g_signal_connect (drv_data->sensor,
+-					                     "measurement",
+-							     G_CALLBACK (measurement_cb),
+-							     sensor_device);
+-
+-		/* Enable sensor */
+-		if (!ssc_sensor_compass_open_sync (drv_data->sensor, g_cancellable_get_current (), &error) &&
+-		    !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+-			g_warning ("Opening SSC compass sensor failed: %s",
+-				   error ? error->message : "No sensor available");
+-	} else {
+-		if (!drv_data->measurement_id)
+-			return;
+-
+-		/* Stop listening for measurements */
+-		g_clear_signal_handler (&drv_data->measurement_id, drv_data->sensor);
+-
+-		/* Disable sensor */
+-		if (!ssc_sensor_compass_close_sync (drv_data->sensor, NULL, &error))
+-			g_warning ("Closing SSC compass sensor failed: %s",
+-				   error ? error->message : "No error details");
++	drv_data->polling_requested = state;
++	if (drv_data->polling_changing)
++		return;
++	drv_data->polling_changing = TRUE;
++	while (!!drv_data->measurement_id != drv_data->polling_requested) {
++		if (drv_data->polling_requested) {
++			drv_data->measurement_id = g_signal_connect (drv_data->sensor, "measurement",
++			                                           G_CALLBACK (measurement_cb), sensor_device);
++			if (!ssc_sensor_compass_open_sync (drv_data->sensor, g_cancellable_get_current (), &error)) {
++				g_clear_signal_handler (&drv_data->measurement_id, drv_data->sensor);
++				break;
++			}
++		} else {
++			g_clear_signal_handler (&drv_data->measurement_id, drv_data->sensor);
++			if (!ssc_sensor_compass_close_sync (drv_data->sensor, NULL, &error))
++				break;
++		}
+ 	}
++	drv_data->polling_changing = FALSE;
++	if (error && !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++		g_warning ("SSC polling transition failed: %s", error->message);
+ }
+ 
+ static void
+--- a/src/drv-ssc-proximity.c
++++ b/src/drv-ssc-proximity.c
+@@ -21,6 +21,8 @@
+ typedef struct DrvData {
+ 	SSCSensorProximity *sensor;
+ 	gulong measurement_id;
++	gboolean polling_requested;
++	gboolean polling_changing;
+ } DrvData;
+ 
+ static gboolean
+@@ -89,30 +91,28 @@
+ {
+ 	DrvData *drv_data = (DrvData *) sensor_device->priv;
+ 	g_autoptr(GError) error = NULL;
+-	if (state) {
+-		if (drv_data->measurement_id)
+-			return;
+-		/* Start listening for measurements */
+-		drv_data->measurement_id = g_signal_connect (drv_data->sensor,
+-					                     "measurement",
+-							     G_CALLBACK (measurement_cb),
+-							     sensor_device);
+ 
+-		/* Enable sensor */
+-		if (!ssc_sensor_proximity_open_sync (drv_data->sensor, g_cancellable_get_current (), &error) &&
+-		    !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+-			g_warning ("Opening SSC proximity sensor failed: %s",
+-				   error ? error->message : "No sensor available");
+-	} else {
+-		if (!drv_data->measurement_id)
+-			return;
+-		/* Stop listening for measurements */
+-		g_clear_signal_handler (&drv_data->measurement_id, drv_data->sensor);
+-		/* Disable sensor */
+-		if (!ssc_sensor_proximity_close_sync (drv_data->sensor, NULL, &error))
+-			g_warning ("Closing SSC proximity sensor failed: %s",
+-				   error ? error->message : "No error details");
++	drv_data->polling_requested = state;
++	if (drv_data->polling_changing)
++		return;
++	drv_data->polling_changing = TRUE;
++	while (!!drv_data->measurement_id != drv_data->polling_requested) {
++		if (drv_data->polling_requested) {
++			drv_data->measurement_id = g_signal_connect (drv_data->sensor, "measurement",
++			                                           G_CALLBACK (measurement_cb), sensor_device);
++			if (!ssc_sensor_proximity_open_sync (drv_data->sensor, g_cancellable_get_current (), &error)) {
++				g_clear_signal_handler (&drv_data->measurement_id, drv_data->sensor);
++				break;
++			}
++		} else {
++			g_clear_signal_handler (&drv_data->measurement_id, drv_data->sensor);
++			if (!ssc_sensor_proximity_close_sync (drv_data->sensor, NULL, &error))
++				break;
++		}
+ 	}
++	drv_data->polling_changing = FALSE;
++	if (error && !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++		g_warning ("SSC polling transition failed: %s", error->message);
+ }
+ 
+ static void
+--- a/src/drv-ssc-light.c
++++ b/src/drv-ssc-light.c
+@@ -21,6 +21,8 @@
+ typedef struct DrvData {
+ 	SSCSensorLight *sensor;
+ 	gulong measurement_id;
++	gboolean polling_requested;
++	gboolean polling_changing;
+ } DrvData;
+ 
+ static gboolean
+@@ -86,32 +88,29 @@
+ ssc_light_set_polling (SensorDevice *sensor_device, gboolean state)
+ {
+ 	DrvData *drv_data = (DrvData *) sensor_device->priv;
+-	g_autoptr (GError) error = NULL;
+-	if (state) {
+-		if (drv_data->measurement_id)
+-			return;
+-		/* Start listening for measurements */
+-		drv_data->measurement_id = g_signal_connect (drv_data->sensor,
+-					                     "measurement",
+-							     G_CALLBACK (measurement_cb),
+-							     sensor_device);
+-		/* Enable sensor */
+-		if (!ssc_sensor_light_open_sync (drv_data->sensor, g_cancellable_get_current (), &error) &&
+-		    !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+-			g_warning ("Opening SSC light sensor failed: %s",
+-				   error ? error->message : "No sensor available");
+-	} else {
+-		if (!drv_data->measurement_id)
+-			return;
++	g_autoptr(GError) error = NULL;
+ 
+-		/* Stop listening for measurements */
+-		g_clear_signal_handler (&drv_data->measurement_id, drv_data->sensor);
+-
+-		/* Disable sensor */
+-		if (!ssc_sensor_light_close_sync (drv_data->sensor, NULL, &error))
+-			g_warning ("Closing SSC light sensor failed: %s",
+-				   error ? error->message : "No error details");
++	drv_data->polling_requested = state;
++	if (drv_data->polling_changing)
++		return;
++	drv_data->polling_changing = TRUE;
++	while (!!drv_data->measurement_id != drv_data->polling_requested) {
++		if (drv_data->polling_requested) {
++			drv_data->measurement_id = g_signal_connect (drv_data->sensor, "measurement",
++			                                           G_CALLBACK (measurement_cb), sensor_device);
++			if (!ssc_sensor_light_open_sync (drv_data->sensor, g_cancellable_get_current (), &error)) {
++				g_clear_signal_handler (&drv_data->measurement_id, drv_data->sensor);
++				break;
++			}
++		} else {
++			g_clear_signal_handler (&drv_data->measurement_id, drv_data->sensor);
++			if (!ssc_sensor_light_close_sync (drv_data->sensor, NULL, &error))
++				break;
++		}
+ 	}
++	drv_data->polling_changing = FALSE;
++	if (error && !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++		g_warning ("SSC polling transition failed: %s", error->message);
+ }
+ 
+ static void

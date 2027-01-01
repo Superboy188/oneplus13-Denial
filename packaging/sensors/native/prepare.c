@@ -53,8 +53,12 @@ static int copy_one(int src, int dst, const char *name, int optional)
 		errx(1, "registry read failed");
 	data[n] = 0;
 	if (memchr(data, 0, n) || strchr(data, '\\') || strcasestr(data, "serial") ||
-	    strcasestr(data, "imei") || strcasestr(data, "uuid") || strcasestr(data, "imsi"))
+	    strcasestr(data, "imei") || strcasestr(data, "uuid") || strcasestr(data, "imsi")) {
+		/* An unsafe optional group is absent from both the view and index. */
+		if (optional)
+			return -1;
 		errx(1, "rejected private or binary entry %s", name);
+	}
 	out = openat(dst, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0400);
 	if (out < 0 || write(out, data, n) != n || close(out))
 		errx(1, "tmpfs staging failed");
@@ -103,7 +107,7 @@ static void stage(int root)
 	int sensors = directory(root, "sensors");
 	int meta = directory(sensors, "registry");
 	int groups = directory(meta, "registry");
-	int dst, files, count = 0;
+	int dst, files, count = 0, rejected = 0;
 
 	if (mkdir("sensors", 0700) || mkdir("sensors/registry", 0700))
 		err(1, "new staging directory required");
@@ -115,8 +119,12 @@ static void stage(int root)
 		int optional = strncmp(name, "alsps_", 6) && strncmp(name, "cct_rear_", 9) &&
 			strcmp(name, "DIR") && strcmp(name, "bmi26x_0_platform.accel.fac_cal.bias") &&
 			strcmp(name, "bmi26x_0_platform.gyro.fac_cal.bias");
-		count += copy_one(groups, files, name, optional);
+		int result = copy_one(groups, files, name, optional);
+		count += result > 0;
+		rejected += result < 0;
 	}
+	if (rejected)
+		warnx("excluded %d unsafe optional registry groups", rejected);
 	filter_index(meta, dst, files);
 	close(files);
 	close(dst);
@@ -134,7 +142,7 @@ static void stage(int root)
 #endif
 
 #define PRIVATE "/usr/lib/oneplus13-ssc"
-#define RUNTIME PRIVATE "/runtime"
+#define RUNTIME "/run/oneplus13-ssc"
 #define ADSP "/dev/fastrpc-adsp-secure"
 
 /* A fresh mount exists only for the lifetime of this process tree. */
@@ -143,6 +151,15 @@ static void serve(void)
 	struct stat st;
 	struct __user_cap_header_struct header = { .version = _LINUX_CAPABILITY_VERSION_3 };
 	struct __user_cap_data_struct empty[_LINUX_CAPABILITY_U32S_3] = {0};
+	const char *notify = getenv("NOTIFY_SOCKET");
+	char *notify_env = NULL;
+	char *env[] = { "LD_LIBRARY_PATH=" PRIVATE, NULL, NULL };
+
+	if (notify) {
+		if (asprintf(&notify_env, "NOTIFY_SOCKET=%s", notify) < 0)
+			err(1, "notification environment");
+		env[1] = notify_env;
+	}
 
 	if (lstat(ADSP, &st) || !S_ISCHR(st.st_mode) || st.st_uid || st.st_gid ||
 	    (st.st_mode & 0777) != 0600)
@@ -162,7 +179,7 @@ static void serve(void)
 	if (syscall(SYS_capset, &header, empty))
 		err(1, "disable root privileges");
 	execle(PRIVATE "/hexagonrpcd", "hexagonrpcd", "-s", "-d", "adsp",
-	       "-f", ADSP, "-R", RUNTIME, (char *)NULL, (char *[]) { "LD_LIBRARY_PATH=" PRIVATE, NULL });
+	       "-f", ADSP, "-R", RUNTIME, (char *)NULL, env);
 	err(1, "execute private hexagonrpcd");
 }
 

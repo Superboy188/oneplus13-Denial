@@ -36,7 +36,7 @@ LEGACY_FILES = (
     "usr/libexec/oneplus13-power-key.py",
     "etc/systemd/logind.conf.d/50-oneplus13-bringup.conf",
     "etc/systemd/logind.conf.d/80-oneplus13-power-key.conf",
-    # Unmask standard Linux sleep/suspend targets now that deep suspend works.
+    # Remove legacy masks from the standard image; Arch RAM has its own policy.
     "etc/systemd/system/sleep.target",
     "etc/systemd/system/suspend.target",
     "etc/systemd/system/hibernate.target",

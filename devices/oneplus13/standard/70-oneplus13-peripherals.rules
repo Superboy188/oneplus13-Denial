@@ -3,5 +3,5 @@
 SUBSYSTEM=="lirc", KERNEL=="lirc[0-9]*", DRIVERS=="ir-dodge-spi", TAG+="uaccess"
 
 # PJZ110 SSC reports +Y with USB down and +Z with the display face up.
-# Rotate X/Y by 180 degrees for iio-sensor-proxy. Keep the distro light and compass tags.
-SUBSYSTEM=="misc", KERNEL=="fastrpc-adsp-secure", ENV{IIO_SENSOR_PROXY_TYPE}+="ssc-accel", ENV{ACCEL_MOUNT_MATRIX}="-1,0,0; 0,-1,0; 0,0,1"
+# Fallback for images without the board hwdb. Respect earlier sensor rules.
+SUBSYSTEM=="misc", KERNEL=="fastrpc-adsp-secure", ENV{IIO_SENSOR_PROXY_TYPE}!="*ssc-accel*", ENV{IIO_SENSOR_PROXY_TYPE}+="ssc-accel", ENV{ACCEL_MOUNT_MATRIX}="-1,0,0; 0,-1,0; 0,0,1"

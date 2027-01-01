@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=硬件自检
+Name[en]=Hardware Check
+Comment=按需运行的只读健康检查与安全外设测试
+Exec=python3 -B /usr/lib/oneplus13-hw-test/hw-test-ui.py
+Icon=utilities-system-monitor
+Categories=System;Monitor;
+Terminal=false
+StartupNotify=false

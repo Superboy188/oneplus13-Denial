@@ -77,7 +77,7 @@ def main():
         raise ValueError('Desktop initramfs differs from QEMU-tested input')
     if not re.fullmatch('[0-9a-f]{64}', d['rootfs_sha256']) or not 1048576 <= d['rootfs_bytes'] <= 3*1024**3:
         raise ValueError('Unexpected rootfs metadata')
-    cmdline = ('rdinit=/init panic=15 oneplus13.desktop=1 oneplus13.rootfs.sha256='+d['rootfs_sha256']+
+    cmdline = ('rdinit=/init panic=15 mem_sleep_default=s2idle oneplus13.desktop=1 oneplus13.rootfs.sha256='+d['rootfs_sha256']+
                ' oneplus13.rootfs.bytes='+str(d['rootfs_bytes']))
     if (len(cmdline) > 256 or (a.desktop/'desktop-cmdline.txt').read_text().strip() != cmdline):
         raise ValueError('Desktop cmdline differs from the tested rootfs')

@@ -1,0 +1,89 @@
+Subject: [PATCH] hexagonrpcd: notify registered listener and propagate failures
+
+Use the optional NOTIFY_SOCKET protocol without libsystemd. Report readiness
+after both registration and DSP initialization; return listener and notification errors to init.
+Install the accompanying notify-ready.h before building.
+
+--- a/hexagonrpcd/rpcd.c
++++ b/hexagonrpcd/rpcd.c
+@@ -187,7 +187,7 @@
+ 	return 0;
+ }
+ 
+-static void *start_reverse_tunnel(int fd, const char *device_dir, const char *dsp)
++static int start_reverse_tunnel(int fd, const char *device_dir, const char *dsp)
+ {
+ 	struct fastrpc_interface **ifaces;
+ 	struct hexagonfs_dirent *root_dir;
+@@ -196,7 +196,7 @@
+ 
+ 	ifaces = malloc(sizeof(struct fastrpc_interface) * n_ifaces);
+ 	if (ifaces == NULL)
+-		return NULL;
++		return -ENOMEM;
+ 
+ 	root_dir = construct_root_dir(device_dir, dsp);
+ 
+@@ -215,18 +215,18 @@
+ 	if (ret)
+ 		goto err;
+ 
+-	run_fastrpc_listener(fd, n_ifaces, ifaces);
++	ret = run_fastrpc_listener(fd, n_ifaces, ifaces);
+ 
+ 	fastrpc_localctl_deinit(ifaces[REMOTECTL]);
+ 
+ 	free(ifaces);
+ 
+-	return NULL;
++	return ret;
+ 
+ err:
+ 	free(ifaces);
+ 
+-	return NULL;
++	return ret;
+ }
+ 
+ static char *read_sysfs_file(const char *path, struct stat *file_stat)
+@@ -433,7 +433,7 @@
+ 	if (ret)
+ 		goto err_close_dev;
+ 
+-	start_reverse_tunnel(fd, device_dir, dsp);
++	ret = start_reverse_tunnel(fd, device_dir, dsp);
+ 
+ 	terminate_clients(n_progs, pids);
+ 
+@@ -441,7 +441,7 @@
+ 	free(pids);
+ 	free(progs);
+ 
+-	return 0;
++	return ret ? 4 : 0;
+ 
+ err_close_dev:
+ 	close(fd);
+--- a/hexagonrpcd/listener.c
++++ b/hexagonrpcd/listener.c
+@@ -29,6 +29,7 @@
+ #include "interface/adsp_listener.h"
+ #include "iobuffer.h"
+ #include "listener.h"
++#include "notify-ready.h"
+ 
+ static int count_sizes_in_type4(const struct hrpc_inner_type_def_interp4 *type,
+ 				const struct fastrpc_io_buffer **curr_inbuf,
+@@ -588,6 +589,12 @@
+ 	ret = adsp_listener_init2(fd);
+ 	if (ret) {
+ 		fprintf(stderr, "Could not initialize the listener: %u\n", ret);
++		return ret;
++	}
++
++	ret = notify_ready();
++	if (ret) {
++		fprintf(stderr, "Could not notify listener readiness\n");
+ 		return ret;
+ 	}
+ 
